@@ -1,0 +1,10 @@
+# dependencies and local environments
+node_modules/
+.venv/
+__pycache__/
+.idea/
+
+# build by-products (dist/microstructure-tutorial.html is kept as the published build)
+dist/preview-*.html
+dist/artifact.html
+dist/.last-build

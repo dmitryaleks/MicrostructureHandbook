@@ -1,0 +1,293 @@
+<section class="chapter" id="ch09" data-num="09" data-short="Order-book signals">
+  <header class="ch-head">
+    <p class="eyebrow"><span class="ch-num">Chapter 09</span><span>Microstructure signals</span></p>
+    <h2>Short-horizon signals from the book</h2>
+    <p class="lede">A scheduler decides how many shares to trade in the next few minutes. The tactic layer decides, many times a second, whether to join the bid, cross the spread or step back, and each of those decisions rests on a forecast of the next few price moves. Order books give that forecast away for anyone who reads them carefully. This chapter covers the main short-horizon signals: queue imbalance, the micro-price, order flow imbalance, trade-sign memory and event clustering. It ends with how to wire them into an execution algorithm without fooling yourself about latency.</p>
+  </header>
+
+  <h3 id="ch09-why">What a tactic needs to know</h3>
+  <p>A passive child order faces three questions that are all about the next few ticks. Will the price move away before I fill, so that I end up chasing? Will it move through me right after I fill, so that my fill was adverse? Is it about to move in my favour, so that I should wait? An aggressive child order faces the mirror question: is the price I am about to pay already stale?</p>
+  <p>A signal is worth acting on only when the move it predicts, over the horizon that matters for the decision, exceeds the cost of acting. For a buyer deciding whether to cross the spread now, the cost of acting is the half-spread \(s/2\) plus the take fee. The benefit is the expected adverse move of the mid while a passive order would have been waiting. Every signal in this chapter is therefore a forecast of \(\E[m_{t+h}-m_t \mid \mathcal F_t]\) for some horizon \(h\), and it has to be judged at the latency at which you can act on it.</p>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Signal</th><th>What it forecasts</th><th>Useful horizon</th><th>Typical use in execution</th></tr></thead>
+      <tbody>
+        <tr><td>Queue imbalance, micro-price</td><td>Direction of the next mid change</td><td>Milliseconds to seconds</td><td>Join, cross or step back; fair value for pegging</td></tr>
+        <tr><td>Order flow imbalance (OFI)</td><td>Mid change over the current interval</td><td>Seconds</td><td>Short-term fair value, cancel triggers</td></tr>
+        <tr><td>Trade-sign memory</td><td>Sign of upcoming market orders</td><td>Seconds to minutes</td><td>Fill-time forecasts, adverse-selection risk</td></tr>
+        <tr><td>Hawkes intensity</td><td>Event rate in the next seconds</td><td>Sub-second to tens of seconds</td><td>Pacing, time-to-fill, burst detection</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3 id="ch09-imbalance">Queue imbalance</h3>
+  <p>Let \(q^b\) and \(q^a\) be the sizes at the best bid and best ask. The <em>queue imbalance</em> is</p>
+  \[ I = \frac{q^b - q^a}{q^b + q^a} \in [-1, 1]. \]
+  <p>The mechanism is easiest to see in a large-tick stock, where the spread sits at one tick most of the time and the mid moves mainly when one of the two best queues empties. If the ask queue empties first, the ask moves up a tick and the mid rises by half a tick. If the bid queue empties first, the mid falls. The smaller queue is more likely to empty first, so a large positive \(I\) (heavy bid, thin ask) predicts an up-move.</p>
+  <p>A toy model makes this quantitative. Treat the two queues as independent driftless diffusions with equal variance, started at \((q^b, q^a)\). The mid ticks up when the ask queue hits zero before the bid queue. That is the probability that a planar Brownian motion started at \(z = q^b + i\,q^a\) leaves the positive quadrant through the axis \(q^a = 0\). The map \(w = z^2\) sends the quadrant to the upper half-plane and that axis to the positive real line. From a point at angle \(\theta\), the harmonic measure of the positive real line in the upper half-plane is \(1-\theta/\pi\). With \(\theta = 2\arctan(q^a/q^b)\):</p>
+  \[ \Prob(\text{up} \mid q^b, q^a) = 1 - \frac{2}{\pi}\arctan\frac{q^a}{q^b} = \frac{2}{\pi}\arctan\frac{q^b}{q^a} = \frac12 + \frac{2}{\pi}\arctan I . \]
+  <p>The last step uses \(q^b/q^a = (1+I)/(1-I)\) and the identity \(\arctan\frac{1+I}{1-I} = \frac{\pi}{4} + \arctan I\). <a class="cite" href="#ref-contlarrard2013">Cont &amp; de Larrard 2013</a> develop this kind of Markovian queue model in full, including what happens after the move when the queues are refilled.</p>
+  <p>Empirically the relationship holds up. <a class="cite" href="#ref-gould2016">Gould &amp; Bonart 2016</a> fit logistic regressions of the next mid move on \(I\) and find strong predictive power, largest for large-tick stocks where queues are long and the spread rarely opens. <a class="cite" href="#ref-lipton2013">Lipton et al. 2013</a> report an approximately linear relation between imbalance and the direction of the next move. In small-tick stocks the spread spans several ticks, the queues at the touch are short and the mid moves mostly on quotes placed inside the spread, so imbalance carries less information.</p>
+  <figure class="fig" id="fig-9-1">
+    <div class="chart" id="chart-9-1"></div>
+    <figcaption><b>Figure 9.1</b> Probability that the next mid move is up, as a function of queue imbalance. Simulated: 2,200 races between two independent symmetric random walks (bid and ask queue sizes in lots, both started uniformly in 1–12), each step moving one queue by ±1 lot, binned by starting imbalance with ±2 standard-error bars. The dashed curves are the driftless diffusion result \(\tfrac12+\tfrac{2}{\pi}\arctan I\) and the linear rule \((1+I)/2\) implied by the weighted mid.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    var rng = MS.rng(91), nb = 10, cnt = [], up = [], sumI = [];
+    for (var b = 0; b < nb; b++) { cnt.push(0); up.push(0); sumI.push(0); }
+    for (var k = 0; k < 2200; k++) {
+      var qb = 1 + rng.int(12), qa = 1 + rng.int(12), I = (qb - qa) / (qb + qa);
+      var x = qb, y = qa, steps = 0;
+      while (x > 0 && y > 0 && steps < 4000) {
+        if (rng() < 0.5) x += rng() < 0.5 ? 1 : -1; else y += rng() < 0.5 ? 1 : -1;
+        steps++;
+      }
+      if (x > 0 && y > 0) continue; /* unresolved within the step cap: dropped */
+      var bin = Math.min(nb - 1, Math.floor((I + 1) / 2 * nb));
+      cnt[bin]++; sumI[bin] += I; if (y <= 0) up[bin]++;
+    }
+    var pts = [], bars = [];
+    for (b = 0; b < nb; b++) {
+      if (cnt[b] < 20) continue;
+      var p = up[b] / cnt[b], se = Math.sqrt(p * (1 - p) / cnt[b]), mI = sumI[b] / cnt[b];
+      pts.push([mI, p, 'n = ' + cnt[b]]);
+      bars.push({ type: 'segment', x0: mI, y0: Math.max(0, p - 2 * se), x1: mI, y1: Math.min(1, p + 2 * se), solid: true, color: 1 });
+    }
+    var grid = MS.linspace(-1, 1, 101);
+    MS.chart('#chart-9-1', {
+      height: 300,
+      x: { label: 'Queue imbalance I', domain: [-1, 1] },
+      y: { label: 'P(next mid move is up)', domain: [0, 1], format: function (v) { return v.toFixed(1); } },
+      series: [
+        { name: 'Simulated race, binned', type: 'scatter', data: pts, color: 1, r: 4.5, opacity: 1, format: function (v) { return (v * 100).toFixed(1) + '%'; } },
+        { name: '½ + (2/π)·arctan I', data: grid.map(function (i) { return [i, 0.5 + 2 / Math.PI * Math.atan(i)]; }), color: 'ink', dash: true },
+        { name: '(1 + I)/2, weighted mid', data: grid.map(function (i) { return [i, (1 + i) / 2]; }), color: 'muted', dash: true }
+      ],
+      annotations: bars.concat([{ type: 'hline', y: 0.5, label: 'coin flip', align: 'left' }])
+    });
+  });
+  </script>
+
+  <h3 id="ch09-microprice">From weighted mid to micro-price</h3>
+  <p>The simplest way to turn imbalance into a price is the size-weighted mid, which leans towards the side with the thinner queue:</p>
+  \[ p^{w} = \frac{q^a\,b + q^b\,a}{q^a + q^b} = m + \frac{s}{2}\, I . \]
+  <p>The identity on the right follows by writing \(b = m - s/2\) and \(a = m + s/2\). It has a clean interpretation. If the next mid move is \(\pm s/2\) with \(\Prob(\text{up}) = (1+I)/2\), then \(\E[m_{\text{next}}] = m + \tfrac{s}{2}(2\Prob(\text{up})-1) = m + \tfrac{s}{2}I = p^w\). So the weighted mid is the one-step expected mid under the linear rule plotted in Figure 9.1. It has three problems as a fair-value estimate:</p>
+  <ul>
+    <li><strong>It is noisy.</strong> It moves on every size update. A 100-share cancel on a thin queue swings it by a large fraction of the spread, and a tactic that pegs to it will re-price constantly.</li>
+    <li><strong>It is not a martingale.</strong> After a mid change the queues are refilled from deeper levels and the imbalance resets. Its forecast \(\E[p^w_{\text{later}} \mid \mathcal F_t]\) is therefore not \(p^w_t\). Used as a forecast beyond the next move, it is biased.</li>
+    <li><strong>It ignores the state of the spread.</strong> The same imbalance means different things when the spread is one tick and when it is three.</li>
+  </ul>
+  <p><a class="cite" href="#ref-stoikov2018">Stoikov 2018</a> fixes all three with the <em>micro-price</em>, defined as the limit of expected mids at the times \(\tau_1, \tau_2, \dots\) of successive mid changes:</p>
+  \[ P^{\text{micro}}_t = \lim_{i\to\infty} \E\big[m_{\tau_i} \mid \mathcal F_t\big]. \]
+  <p>Assume that the state \(x = (I, s)\), with \(I\) discretized into buckets and \(s\) in ticks, is Markov, and that mid increments do not depend on the mid level. Then the micro-price is the mid plus an adjustment that depends only on the state, \(P^{\text{micro}} = m + g(I, s)\), with \(g = \sum_{i \ge 1} g^i\) computed from three transition matrices estimated by counting. \(Q\) holds transitions between states that leave the mid unchanged. \(R^1\) holds transitions that change the mid, and \(K\) is the vector of mid-change sizes. \(R^2\) maps a mid-changing transition to the state that follows it. Then</p>
+  \[ g^1 = (\mathrm{Id} - Q)^{-1} R^1 K, \qquad B = (\mathrm{Id} - Q)^{-1} R^2, \qquad g^{i+1} = B\, g^i . \]
+  <p>\(g^1\) is the expected size of the first mid change. The higher terms correct for the fact that the state after a move still carries information about the move after that. Stoikov symmetrizes the data by adding each observation's mirror image (\(I \to -I\), price changes negated), which makes \(g\) odd in \(I\). The result stays inside the spread, is a martingale under the fitted chain, and in his data forecasts future mids better than either the mid or the weighted mid. With 10 imbalance buckets and 2 spread states the whole model is a few hundred counts per symbol per day, which is cheap to refit overnight.</p>
+  <div class="callout key">
+    <p class="callout-title">Key result</p>
+    <p>Imbalance predicts the direction of the next mid change. The weighted mid turns that into a price but is noisy and biased beyond one step. The micro-price \(m + g(I,s)\) is the martingale version: the expected mid after all the predictable moves implied by the current book state have played out.</p>
+  </div>
+
+  <h3 id="ch09-ofi">Order flow imbalance</h3>
+  <p>Trade imbalance, meaning signed market-order volume, misses most of what happens in a book. Most events are limit-order additions and cancellations, and they move prices too: a cancelled bid queue moves the mid just as surely as a market sell that consumes it. <a class="cite" href="#ref-cont2014">Cont, Kukanov &amp; Stoikov 2014</a> define a per-event contribution that counts every change at the best quotes. With best bid price and size \((P^b_n, q^b_n)\) and best ask \((P^a_n, q^a_n)\) after event \(n\):</p>
+  \[ e_n = \ind_{\{P^b_n \ge P^b_{n-1}\}}\, q^b_n - \ind_{\{P^b_n \le P^b_{n-1}\}}\, q^b_{n-1} - \ind_{\{P^a_n \le P^a_{n-1}\}}\, q^a_n + \ind_{\{P^a_n \ge P^a_{n-1}\}}\, q^a_{n-1}. \]
+  <p>The four cases on the bid side read as follows. If the bid price is unchanged, both indicators are one and \(e_n\) picks up the size change \(q^b_n - q^b_{n-1}\): additions count as buying pressure and cancellations or sells into the bid count as selling pressure. If the bid improves, the whole new queue counts as demand. If the bid drops, the whole old queue counts as supply removed. The ask side is the mirror image with opposite sign. Order flow imbalance over an interval \(k\) is the sum \(\mathrm{OFI}_k = \sum_{n \in k} e_n\).</p>
+  <p>Now suppose every price level beyond the best holds \(D\) shares and the tick is \(\delta\). Removing \(D\) shares from the ask moves the ask up one tick and the mid up \(\delta/2\). Each share of net order flow therefore moves the mid by \(\delta/(2D)\):</p>
+  \[ \Delta m_k = \beta\, \mathrm{OFI}_k + \epsilon_k, \qquad \beta \approx \frac{\delta}{2D}. \tag{9.1} \]
+  <p>Cont, Kukanov and Stoikov find that this linear relation holds well in data. The slope is inversely proportional to average depth, and the explained variance is high at horizons of seconds: they report an average \(R^2\) of about 65% for the S&amp;P 500 stocks in their sample. Trade imbalance alone explains much less and adds little once OFI is included. Note the contrast with Chapter 5: OFI impact is <em>linear</em>, while metaorder impact is concave. The two measure different things. OFI is contemporaneous net demand at the touch over a few seconds. The square-root law describes the cumulative effect of a metaorder over minutes or hours, during which the book refills (<a href="#ch05">Chapter 5</a>, <a href="#ch06">Chapter 6</a>).</p>
+  <p>Two extensions matter in practice. Deeper levels carry information too: <a class="cite" href="#ref-cont2023">Cont, Cucuringu &amp; Zhang 2023</a> build multi-level OFI and combine the levels through their first principal component, which raises explanatory power. They also study cross-impact. Once a stock's own multi-level OFI is in the regression, other stocks' flow adds little to explaining contemporaneous returns, but lagged cross-asset flow carries some short-lived forecasting information.</p>
+  <figure class="fig" id="fig-9-2">
+    <div class="controls" id="ctl-9-2"></div>
+    <div class="chart" id="chart-9-2"></div>
+    <figcaption><b>Figure 9.2</b> OFI regression on a simulated book. Simulated: a stylized one-tick book where every new level holds \(D\) lots. Each event is a limit order (40%, half of them inside the spread when it is wider than one tick), a cancel (30%) or a market order (30%) on a random side, with exponential sizes of mean \(D/4\). There are 250 intervals, and Gaussian noise is added to the mid change. The fitted slope (solid) is close to the stylized value \(1/(2D)\) ticks per lot (dashed). Short intervals look like noise because the mid moves in half-tick jumps.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    function simulate(D, perInt, noise, seed) {
+      var rng = MS.rng(seed), bid = 0, ask = 1, qb = D, qa = D, mSize = Math.max(1, D / 4);
+      var pts = [];
+      for (var k = 0; k < 250; k++) {
+        var e = 0, m0 = (bid + ask) / 2;
+        for (var n = 0; n < perInt; n++) {
+          var pb = bid, pqb = qb, pa = ask, pqa = qa;
+          var size = Math.max(1, Math.round(rng.exp(1 / mSize)));
+          var isBid = rng() < 0.5, u = rng();
+          if (u < 0.4) {
+            if (ask - bid > 1 && rng() < 0.5) { if (isBid) { bid += 1; qb = size; } else { ask -= 1; qa = size; } }
+            else if (isBid) qb += size; else qa += size;
+          } else {
+            /* cancel (0.4-0.7) or market order (0.7-1): both deplete the touch */
+            if (isBid) { qb -= size; if (qb <= 0) { bid -= 1; qb = D; } }
+            else { qa -= size; if (qa <= 0) { ask += 1; qa = D; } }
+          }
+          e += (bid >= pb ? qb : 0) - (bid <= pb ? pqb : 0) - (ask <= pa ? qa : 0) + (ask >= pa ? pqa : 0);
+        }
+        pts.push([e, (bid + ask) / 2 - m0 + noise * rng.normal()]);
+      }
+      return pts;
+    }
+    MS.interactive('#chart-9-2', '#ctl-9-2', [
+      { key: 'D', label: 'Depth per level D (lots)', min: 5, max: 100, step: 5, value: 30, fmt: function (v) { return v.toFixed(0); } },
+      { key: 'noise', label: 'Extra mid noise (ticks, sd)', min: 0, max: 1, step: 0.05, value: 0.1, fmt: function (v) { return v.toFixed(2); } },
+      { key: 'per', label: 'Book events per interval', min: 5, max: 200, step: 5, value: 50, fmt: function (v) { return v.toFixed(0); } },
+      { type: 'button', key: 'seed', label: 'New sample', value: 3 }
+    ], function (v) {
+      var pts = simulate(v.D, v.per, v.noise, v.seed);
+      var xs = pts.map(function (p) { return p[0]; }), ys = pts.map(function (p) { return p[1]; });
+      var fit = MS.linreg(xs, ys);
+      var slope = isFinite(fit.slope) ? fit.slope : 0, icpt = isFinite(fit.intercept) ? fit.intercept : 0, r2 = isFinite(fit.r2) ? fit.r2 : 0;
+      var lo = Math.min.apply(null, xs), hi = Math.max.apply(null, xs);
+      if (lo === hi) { lo -= 1; hi += 1; }
+      return {
+        height: 320,
+        x: { label: 'OFI over the interval (lots)' },
+        y: { label: 'Mid change over the interval (ticks)' },
+        series: [
+          { name: 'Intervals', type: 'scatter', data: pts, color: 1, r: 2.5, opacity: 0.45 },
+          { name: 'OLS fit', data: [[lo, icpt + slope * lo], [hi, icpt + slope * hi]], color: 'ink' },
+          { name: 'Stylized slope 1/(2D)', data: [[lo, lo / (2 * v.D)], [hi, hi / (2 * v.D)]], color: 'muted', dash: true }
+        ],
+        readout: [
+          { label: 'Fitted β', value: slope.toFixed(4) + ' ticks/lot' },
+          { label: '1/(2D)', value: (1 / (2 * v.D)).toFixed(4) },
+          { label: 'R²', value: (r2 * 100).toFixed(0) + '%' }
+        ]
+      };
+    });
+  });
+  </script>
+  <p>Computing OFI from a top-of-book stream takes a few vectorized lines. The function below assumes one row per change of the best bid or ask, in exchange-timestamp order, from the same feed the strategy trades on.</p>
+  <pre data-label="Python"><code class="language-python">import numpy as np
+import pandas as pd
+
+def order_flow_imbalance(l1: pd.DataFrame, freq: str = "10s") -> pd.DataFrame:
+    """l1: one row per top-of-book update, DatetimeIndex in exchange time,
+    columns bid_px, bid_sz, ask_px, ask_sz. Returns OFI, mid change and depth per bucket."""
+    b, bq, a, aq = (l1[c] for c in ("bid_px", "bid_sz", "ask_px", "ask_sz"))
+    b0, bq0, a0, aq0 = b.shift(), bq.shift(), a.shift(), aq.shift()
+    e = ((b >= b0) * bq - (b <= b0) * bq0
+         - (a <= a0) * aq + (a >= a0) * aq0).astype(float)
+    e.iloc[0] = 0.0                               # no previous state for the first row
+    mid = (b + a) / 2
+    out = pd.DataFrame({
+        "ofi": e.resample(freq).sum(),
+        "dmid": mid.resample(freq).last().ffill().diff(),
+        "depth": ((bq + aq) / 2).resample(freq).mean(),
+    }).dropna()
+    return out
+
+bars = order_flow_imbalance(l1, "10s")
+beta, alpha = np.polyfit(bars["ofi"], bars["dmid"], deg=1)
+# depth-normalized version, comparable across symbols and days:
+bars["ofi_norm"] = bars["ofi"] / bars["depth"]</code></pre>
+
+  <h3 id="ch09-signs">Trade signs remember</h3>
+  <p>Label each market order with its sign \(\varepsilon_t = +1\) for buyer-initiated and \(-1\) for seller-initiated, in event time. The sign autocorrelation decays as a power law:</p>
+  \[ C(\ell) = \Cov(\varepsilon_t, \varepsilon_{t+\ell}) \simeq c\,\ell^{-\gamma}, \qquad 0 < \gamma < 1 . \]
+  <p>Because \(\gamma < 1\), the sum \(\sum_\ell C(\ell)\) diverges and the sign series has <em>long memory</em>. <a class="cite" href="#ref-lillo2004">Lillo &amp; Farmer 2004</a> document it with \(\gamma\) around 0.5 in equities. The leading explanation is order splitting. <a class="cite" href="#ref-lillo2005">Lillo, Mike &amp; Farmer 2005</a> show that if metaorder sizes have a Pareto tail \(\Prob(L > x) \sim x^{-\alpha}\) and are executed as runs of same-signed child orders, then \(\gamma = \alpha - 1\). A tail exponent of \(\alpha \approx 1.5\) gives \(\gamma \approx 0.5\).</p>
+  <p>This creates a puzzle. If the next trade's sign is predictable, why are prices not predictable? Because liquidity providers anticipate the continuation and the price response to an <em>expected</em> trade is smaller than to a surprising one. In the propagator language of <a href="#ch06">Chapter 6</a>, the impact of each trade decays at just the rate needed to cancel the predictability of signs. Two consequences matter for execution:</p>
+  <ul>
+    <li><strong>You are part of the signal.</strong> Your child orders form a run of same-signed trades. Randomizing child sizes and timing makes individual prints harder to attribute, but it cannot hide the net flow. Everyone who reads sign autocorrelation sees your parent order, at least statistically.</li>
+    <li><strong>Other people's runs forecast your fills.</strong> After a run of market sells, more sells are likely. A resting bid will fill sooner and with worse adverse selection, and a resting ask will wait longer. A simple predictor is an exponentially weighted average of recent signs, or a regression of \(\varepsilon_{t+1}\) on many lags, since with long memory distant lags still carry weight.</li>
+  </ul>
+
+  <h3 id="ch09-hawkes">Clustering in time: Hawkes processes</h3>
+  <p>Order-book events arrive in bursts. A trade triggers quote updates, quote updates trigger more trades, and a news shock sets off a cascade. A <em>Hawkes process</em> (<a class="cite" href="#ref-hawkes1971">Hawkes 1971</a>) captures this self-excitation. Its intensity is a baseline plus the decaying influence of past events:</p>
+  \[ \lambda(t) = \mu + \sum_{t_i < t} \alpha\, e^{-\beta (t - t_i)} . \]
+  <p>The branching view makes it intuitive. Each event independently spawns a Poisson number of "children" with mean \(n = \int_0^\infty \alpha e^{-\beta u}\,du = \alpha/\beta\), the <em>branching ratio</em>. The process is stationary only if \(n < 1\). Then the mean event rate is \(\Lambda = \mu/(1-n)\), and \(n\) is the fraction of events triggered by earlier events rather than by the exogenous baseline. <a class="cite" href="#ref-bacry2015hawkes">Bacry, Mastromatteo &amp; Muzy 2015</a> review the finance applications. Branching ratios estimated in liquid markets are high, which means most activity is endogenous. Multivariate versions model buys, sells, limit orders and cancels as mutually exciting streams. For example, market buys excite further market buys, which is another view of sign persistence.</p>
+  <p>The exponential kernel makes maximum likelihood cheap. With events \(t_1 < \dots < t_N\) on \([0,T]\), define the recursion \(A_1 = 0\) and \(A_i = e^{-\beta(t_i - t_{i-1})}(1 + A_{i-1})\). Then \(\lambda(t_i) = \mu + \alpha A_i\) and the log-likelihood is</p>
+  \[ \log L = \sum_{i=1}^{N} \log\big(\mu + \alpha A_i\big) - \mu T - \frac{\alpha}{\beta}\sum_{i=1}^{N}\big(1 - e^{-\beta (T - t_i)}\big). \]
+  <p>This is \(O(N)\) per evaluation, so a day of events fits in milliseconds. Simulation uses Ogata's thinning algorithm (<a class="cite" href="#ref-ogata1981">Ogata 1981</a>). Between events the intensity only decays, so its current value bounds it until the next event. Draw a candidate time from a Poisson process at that bound, then accept it with probability \(\lambda(t)/\bar\lambda\).</p>
+  <figure class="fig" id="fig-9-3">
+    <div class="controls" id="ctl-9-3"></div>
+    <div class="chart" id="chart-9-3"></div>
+    <figcaption><b>Figure 9.3</b> A self-exciting event stream. Simulated with Ogata thinning: baseline \(\mu = 0.5\) events/s, decay \(\beta = 2\)/s, \(\alpha = n\beta\), over 120 seconds. Event times are marked on the time axis. As the branching ratio \(n\) approaches 1, the same baseline produces long bursts and a much higher average rate \(\mu/(1-n)\).</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    var MU = 0.5, BETA = 2, T = 120;
+    function simulate(n, seed) {
+      var rng = MS.rng(seed), alpha = n * BETA, t = 0, S = 0, ev = [];
+      while (true) {
+        var lamBar = MU + S, w = rng.exp(lamBar);
+        t += w; S *= Math.exp(-BETA * w);
+        if (t >= T) break;
+        if (rng() * lamBar <= MU + S) { ev.push(t); S += alpha; }
+      }
+      var grid = [], j = 0, last = 0, Sg = 0, N = 1200;
+      for (var g = 0; g <= N; g++) {
+        var tg = T * g / N;
+        while (j < ev.length && ev[j] <= tg) { Sg = Sg * Math.exp(-BETA * (ev[j] - last)) + alpha; last = ev[j]; j++; }
+        Sg *= Math.exp(-BETA * (tg - last)); last = tg;
+        grid.push([tg, MU + Sg]);
+      }
+      return { ev: ev, grid: grid };
+    }
+    MS.interactive('#chart-9-3', '#ctl-9-3', [
+      { key: 'n', label: 'Branching ratio n = α/β', min: 0, max: 0.95, step: 0.05, value: 0.7, fmt: function (v) { return v.toFixed(2); } },
+      { type: 'button', key: 'seed', label: 'New sample', value: 15 }
+    ], function (v) {
+      var r = simulate(v.n, v.seed);
+      return {
+        height: 280,
+        x: { label: 'Time (seconds)', domain: [0, T] },
+        y: { label: 'Intensity λ(t), events per second', zero: true },
+        series: [
+          { name: 'Intensity λ(t)', data: r.grid, color: 1, width: 1.5 },
+          { name: 'Events', type: 'scatter', data: r.ev.map(function (t) { return [t, 0]; }), color: 2, r: 2.5, opacity: 0.55 }
+        ],
+        annotations: [{ type: 'hline', y: MU, label: 'baseline μ', align: 'left' }],
+        readout: [
+          { label: 'Expected rate μ/(1−n)', value: (MU / (1 - v.n)).toFixed(2) + ' /s' },
+          { label: 'Realized rate', value: (r.ev.length / T).toFixed(2) + ' /s' },
+          { label: 'Endogenous share', value: (v.n * 100).toFixed(0) + '%' }
+        ]
+      };
+    });
+  });
+  </script>
+  <p>In an execution system a fitted Hawkes intensity does three jobs. It forecasts traded volume over the next seconds, which a POV tactic needs to pace itself. It forecasts time-to-fill for resting orders. It also flags bursts, when resting orders are most likely to be run over and quote-based fair values are most likely stale.</p>
+
+  <h3 id="ch09-deep">Learning the map end to end</h3>
+  <p>Hand-built features compress the book into a few numbers. <a class="cite" href="#ref-sirignano2019">Sirignano &amp; Cont 2019</a> instead train deep recurrent networks on raw order-book histories pooled across hundreds of stocks to predict the direction of the next mid move. Their universal model, trained on all stocks together, outperforms models trained stock by stock and generalizes to stocks outside the training set. The history of the book carries information beyond the current snapshot. That suggests price formation has common features across stocks that a single model can learn.</p>
+  <p>For an execution team the practical reading is to set baselines first. A logistic regression on imbalance, spread state and multi-level OFI is fast, stable and easy to monitor. A deep model has to beat it out of sample, at the latency at which you will act, and with an inference cost that fits your latency budget. Retraining cadence, feature drift across tick-size regimes and the operational cost of a model you cannot inspect all count against it.</p>
+
+  <h3 id="ch09-using">Using signals inside an execution algorithm</h3>
+  <p><strong>Horizon versus latency.</strong> What matters is the move from the moment your order arrives at the venue, \(t+L\), to the end of the decision horizon, \(t+L+h\). Measure the signal's decay curve directly:</p>
+  \[ \phi(L, h) = \E\big[\, d\,(m_{t+L+h} - m_{t+L}) \mid \text{signal}_t \,\big]. \]
+  <p>A queue-imbalance signal that predicts the next tick 60% of the time is worthless to a tactic with a 500 µs round trip if the queue usually empties within 200 µs. By the time your order lands, the move is already in the price. Plot \(\phi\) against \(L\) for your real latency distribution before you build anything on top of a signal.</p>
+  <p><strong>Passive or aggressive.</strong> For a buyer, a micro-price well above the mid says the mid is about to rise. A resting bid is likely to be left behind, so crossing now is cheaper than chasing later. A micro-price below the mid says a resting bid is likely to fill, but just before a down-tick. That is adverse selection, and posting one level deeper or waiting may pay. <a href="#ch10">Chapter 10</a> turns this into an explicit expected-cost comparison. A common production form is a pair of thresholds on \((P^{\text{micro}} - m)/s\) with hysteresis, so the tactic does not flip-flop on noise.</p>
+  <p><strong>Cancel triggers.</strong> A resting bid whose own queue has become very thin relative to the ask queue (\(I\) strongly negative) is about to be either filled or run through. Cancelling avoids the toxic fill but gives up queue position, which has value of its own in large-tick names (<a href="#ch10">Chapter 10</a>). The right threshold is an empirical question answered with fill-conditioned markouts.</p>
+  <p><strong>Schedule tilt.</strong> Signals with horizons of minutes belong in the scheduler, not the tactic layer. Examples are persistent flow in one direction, or a long run of same-signed trades from someone else's metaorder. They enter optimal-execution models as a drift term that makes the trader front-load when the expected move is adverse and slow down when it is favourable (<a href="#ch07">Chapter 7</a>; <a class="cite" href="#ref-cartea2016of">Cartea &amp; Jaimungal 2016</a>; <a class="cite" href="#ref-lehalle2019">Lehalle &amp; Neuman 2019</a>).</p>
+  <div class="callout eng">
+    <p class="callout-title">Engineering note</p>
+    <ul>
+      <li><strong>Compute features on the feed you act on.</strong> Use direct feeds and exchange timestamps, in event time. A signal built from the consolidated tape and backtested against direct-feed fills has look-ahead hidden in the latency difference.</li>
+      <li><strong>Make OFI incremental.</strong> Each top-of-book message updates a running sum in \(O(1)\). Keep per-level OFI for the first few levels so multi-level variants are free.</li>
+      <li><strong>Normalize by depth.</strong> OFI in shares is not comparable across symbols or across the day. Divide by a rolling average of touch depth, as in (9.1).</li>
+      <li><strong>Calibrate per tick regime.</strong> Large-tick and small-tick names need separate models, and a stock can move between regimes when its price moves or the tick rules change (<a href="#ch02">Chapter 2</a>).</li>
+      <li><strong>Log the signal with every order decision.</strong> Store the value and the timestamp, so post-trade analysis can condition markouts on it.</li>
+    </ul>
+  </div>
+  <div class="callout pitfall">
+    <p class="callout-title">Pitfall</p>
+    <ul>
+      <li><strong>Zero-latency labels.</strong> Evaluating "next mid move" accuracy as if you could act at the instant of the signal inflates every metric. Shift labels by your measured decision-plus-wire latency.</li>
+      <li><strong>Overlapping windows.</strong> Rolling 10-second windows sampled every second share 90% of their data. The effective sample is about ten times smaller than the row count, so naive variances are understated tenfold and t-statistics are overstated by roughly \(\sqrt{10}\approx 3\times\). Use non-overlapping windows or HAC standard errors.</li>
+      <li><strong>Your own orders in the label.</strong> If your child orders moved the mid, a signal that "predicts" the move may be predicting your own impact. Exclude intervals with your activity, or model the impact explicitly.</li>
+      <li><strong>Mid moves are not your P&amp;L.</strong> A buyer trades at the ask or rests at the bid. A signal that predicts half-tick mid moves may never pay for a full-spread crossing.</li>
+    </ul>
+  </div>
+
+  <div class="takeaways">
+    <h4>Takeaways</h4>
+    <ul>
+      <li>Queue imbalance predicts the next mid move, most strongly in large-tick names. A driftless queue race gives \(\Prob(\text{up}) = \tfrac12 + \tfrac{2}{\pi}\arctan I\).</li>
+      <li>The weighted mid \(m + \tfrac{s}{2}I\) is a one-step forecast. The micro-price \(m + g(I,s)\) is its martingale, multi-step version, fitted from a small Markov chain.</li>
+      <li>Order flow imbalance counts additions, cancels and trades at the touch. Mid changes are close to linear in OFI, with slope about \(1/(2\,\text{depth})\) and high \(R^2\) at horizons of seconds.</li>
+      <li>Trade signs have long memory because metaorders are split. Your own flow is visible, and other people's runs forecast your fill times and adverse selection.</li>
+      <li>Hawkes processes describe bursts. The branching ratio \(n = \alpha/\beta\) is the share of endogenous activity, and the mean rate is \(\mu/(1-n)\).</li>
+      <li>Judge every signal by its decay curve at your real latency, and against the cost of acting, not by raw hit rate.</li>
+    </ul>
+  </div>
+</section>

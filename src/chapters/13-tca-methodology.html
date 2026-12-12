@@ -1,0 +1,305 @@
+<section class="chapter" id="ch13" data-num="13" data-short="TCA and research methodology">
+  <header class="ch-head">
+    <p class="eyebrow"><span class="ch-num">Chapter 13</span><span>Measurement</span></p>
+    <h2>TCA and research methodology</h2>
+    <p class="lede">Every chapter so far proposes a way to lower slippage. This one is about knowing whether it worked. Execution costs are small numbers buried under large price noise. The order populations you compare are rarely alike, and the benchmarks can be contaminated by your own trading. A sound transaction cost analysis (TCA) pipeline normalizes for noise, attributes cost to its drivers with honest standard errors, and settles questions with randomized experiments instead of anecdotes. Without that discipline, the rest of the handbook optimizes noise.</p>
+  </header>
+
+  <h3 id="ch13-lifecycle">Three moments of TCA</h3>
+  <p>TCA is often treated as a monthly report. In a well-run execution platform it is a loop with three stages, each with a different job.</p>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Stage</th><th>Question</th><th>Main outputs</th><th>Typical consumers</th></tr></thead>
+      <tbody>
+        <tr><td>Pre-trade</td><td>What will this order cost, and how risky is it?</td><td>Expected cost \(\hat c\), cost risk \(\hat\sigma\), suggested horizon and algo</td><td>Traders, portfolio construction, scheduler</td></tr>
+        <tr><td>Intra-trade</td><td>Is this order behaving as expected?</td><td>Realized vs. expected cost path, participation, fill and reject rates, markouts</td><td>Trading desk, alerting, adaptive algos</td></tr>
+        <tr><td>Post-trade</td><td>What did it cost, why, and what should change?</td><td>Implementation shortfall decomposition, attribution, model recalibration, experiment readouts</td><td>Research, best-execution committees, model owners</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p><strong>Pre-trade</strong> estimates come from the impact models of <a href="#ch05">Chapter 5</a> and the risk term of <a href="#ch07">Chapter 7</a>. They matter twice: once for the decision (horizon, algo, whether to trade at all), and again post-trade as the yardstick that normalizes realized cost.</p>
+  <p><strong>Intra-trade</strong> monitoring compares the order with its plan as it runs. The tempting metric, realized slippage against arrival so far, is the noisiest one available. After a fraction \(t\) of a day, the price alone has moved by about \(\sigma\sqrt t\), roughly 100 bps for a 2%-volatility stock after a quarter of a day. An alert on "slippage above expected + 2 standard deviations" fires on market moves and rarely on execution problems. Low-noise process metrics are more useful intra-trade: participation against target, the fraction of volume taken passively, fill and reject rates by venue, and child-order markouts (<a href="#ch04">Chapter 4</a>). These detect a broken tactic within minutes.</p>
+  <p><strong>Post-trade</strong> analysis is where the statistics of the rest of this chapter apply.</p>
+
+  <h3 id="ch13-normalize">Normalizing costs: the noise floor</h3>
+  <p>Write the realized implementation shortfall of order \(i\), in bps, as its expected cost plus noise: \(c_i = \hat c_i + e_i\). For a constant-rate schedule over horizon \(T_i\) days, the noise is dominated by the price path while the order is open, and <a href="#ch00">Chapter 0</a> showed that its standard deviation is</p>
+  \[ \hat\sigma_i \;=\; \sigma_i\,\sqrt{T_i/3}\qquad(\text{bps, with } \sigma_i \text{ the daily volatility in bps}). \]
+  <p>For a 2%-volatility stock (\(\sigma_i = 200\) bps) worked over half a day, \(\hat\sigma_i = 200\sqrt{1/6}\approx 82\) bps, against an expected cost of perhaps 10 bps. A single order's realized cost therefore says almost nothing about execution quality. Estimating a mean cost to within ±1 bps (one standard error) from such orders needs \(82^2\approx 6{,}700\) of them. The natural per-order statistic is the <strong>normalized cost</strong></p>
+  <div class="keyeq">
+    <p class="callout-title">Key equation</p>
+    \[ z_i \;=\; \frac{c_i - \hat c_i}{\hat\sigma_i}. \tag{13.1} \]
+  </div>
+  <p>If the cost model is right, \(z_i\) has mean zero and unit variance whatever the order's size, stock or horizon. That makes orders comparable, flags genuine outliers, and gives a well-scaled test statistic. A persistent mean \(\bar z \ne 0\) for an algo, a broker or a segment means the pre-trade model is miscalibrated or the execution under- or over-performs. A standard deviation of \(z\) far from 1 means \(\hat\sigma\) is mis-specified.</p>
+  <figure class="fig" id="fig-13-1">
+    <div class="controls" id="ctl-13-1"></div>
+    <div class="chart" id="chart-13-1"></div>
+    <figcaption><b>Figure 13.1</b> Realized against expected cost for 400 simulated parent orders, half executed by algo A and half by algo B. Simulated: \(\sigma\) = 200 bps/day. Order size \(Q/V\) is log-normal around 2% (log-sd 1.0, clipped to [0.1%, 30%]). Horizon \(T = Q/(0.1V)\), clipped to [0.02, 1] day. Expected cost \(\hat c = 2 + 0.7\,\sigma\sqrt{Q/V}\). Noise is \(\hat\sigma\) times a unit-variance Student-t with 5 degrees of freedom (seed 1301). The shaded band is \(\hat c \pm 2\hat\sigma\). The slider adds a true underperformance to algo B only.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    var r = MS.rng(1301), sigBps = 200, orders = [];
+    function cost(q) { return 2 + 0.7 * sigBps * Math.sqrt(q); }
+    function risk(q) { return sigBps * Math.sqrt(MS.clamp(q / 0.1, 0.02, 1) / 3); }
+    for (var i = 0; i < 400; i++) {
+      var q = MS.clamp(Math.exp(Math.log(0.02) + r.normal()), 0.001, 0.3);
+      orders.push({ c: cost(q), s: risk(q), e: r.studentT(5) / Math.sqrt(5 / 3), b: i % 2 });
+    }
+    var qs = MS.logspace(0.001, 0.3, 80);
+    var band = qs.map(function (q) { return [cost(q), cost(q) - 2 * risk(q), cost(q) + 2 * risk(q)]; });
+    var diag = qs.map(function (q) { return [cost(q), cost(q)]; });
+    MS.interactive('#chart-13-1', '#ctl-13-1', [
+      { key: 'd', label: 'True extra cost of algo B', min: 0, max: 30, step: 1, value: 10, fmt: function (v) { return v.toFixed(0) + ' bps'; } }
+    ], function (v) {
+      var A = [], B = [], zA = [], zB = [], cA = [], cB = [], out = 0;
+      orders.forEach(function (o) {
+        var a = o.c + o.s * o.e + (o.b ? v.d : 0), z = (a - o.c) / o.s;
+        if (Math.abs(z) > 2) out++;
+        (o.b ? B : A).push([o.c, a]); (o.b ? zB : zA).push(z); (o.b ? cB : cA).push(a - o.c);
+      });
+      var seZ = Math.sqrt(MS.variance(zA) / zA.length + MS.variance(zB) / zB.length);
+      var seC = Math.sqrt(MS.variance(cA) / cA.length + MS.variance(cB) / cB.length);
+      var tz = (MS.mean(zB) - MS.mean(zA)) / seZ, tc = (MS.mean(cB) - MS.mean(cA)) / seC;
+      return {
+        height: 340,
+        x: { label: 'Expected cost (bps)' },
+        y: { label: 'Realized cost (bps)' },
+        series: [
+          { name: '±2σ band', type: 'band', data: band, color: 'muted', opacity: 0.18, tooltip: false },
+          { name: 'Expected = realized', data: diag, color: 'ink', dash: true, tooltip: false },
+          { name: 'Algo A orders', type: 'scatter', data: A, color: 1, r: 3, opacity: 0.7 },
+          { name: 'Algo B orders', type: 'scatter', data: B, color: 2, r: 3, opacity: 0.7 }
+        ],
+        readout: [
+          { label: 'Outside ±2σ', value: (100 * out / orders.length).toFixed(1) + '%' },
+          { label: 'B − A, raw bps', value: (MS.mean(cB) - MS.mean(cA)).toFixed(1) + ' (t = ' + tc.toFixed(1) + ')' },
+          { label: 'B − A, mean z', value: (MS.mean(zB) - MS.mean(zA)).toFixed(2) + ' (t = ' + tz.toFixed(1) + ')' }
+        ]
+      };
+    });
+  });
+  </script>
+  <p>At the default setting, algo B is 10 bps worse on every order. No single point reveals it, and B's orders sit inside the band as often as A's. Aggregation does reveal it. The raw-bps difference has a t-statistic of about 1.4, and the difference in mean \(z\) has about 1.7, because normalization stops the few long-horizon orders with \(\hat\sigma\) above 100 bps from dominating the average. Neither clears a conventional significance threshold with 200 orders per algo. That foreshadows the power calculation below.</p>
+  <h4>Weighting</h4>
+  <p>Three averages answer three different questions, and reports should say which one they use.</p>
+  <ul>
+    <li>The <strong>notional-weighted mean</strong> \(\sum_i N_i c_i/\sum_i N_i\) is the cost in dollars per dollar traded, the number a portfolio actually pays. It is dominated by the few largest orders.</li>
+    <li>The <strong>equal-weighted mean</strong> describes the typical order.</li>
+    <li>The <strong>inverse-variance-weighted mean</strong>, with weights \(1/\hat\sigma_i^2\), is the most precise estimate of an effect common to all orders, such as "algo B costs 3 bps more". It is the right default for comparisons and experiments.</li>
+  </ul>
+
+  <h3 id="ch13-attribution">Attribution: why did it cost that much?</h3>
+  <p>A cost difference between two groups of orders means little until you control for what the orders were. Attribution regresses realized cost on its known drivers:</p>
+  \[ c_i \;=\; \beta_0 + \beta_1\,\tfrac{s_i}{2} + \beta_2\,\sigma_i\sqrt{Q_i/V_i} + \beta_3\,m_i + \sum_a \gamma_a D_{a,i} + \varepsilon_i . \]
+  <p>Here \(s_i/2\) is the half-spread at arrival, \(\sigma_i\sqrt{Q_i/V_i}\) is the square-root impact regressor of <a href="#ch05">Chapter 5</a> (so \(\beta_2\) estimates \(Y\)), and \(m_i\) is pre-trade momentum signed by side: \(d_i\) times the stock's return over a window before arrival. Buying into a rising stock is expensive, and traders do it more often when urgent. The \(D_{a,i}\) are algo or broker indicators, and \(\gamma_a\) is the attributable algo effect after controls. All regressors must be known at arrival (see look-ahead, below). Two estimation details decide whether the standard errors can be trusted.</p>
+  <ul>
+    <li><strong>Heteroskedasticity.</strong> \(\Var(\varepsilon_i)\approx\hat\sigma_i^2\) varies by a factor of 50 or more across orders. Weighted least squares with weights \(1/\hat\sigma_i^2\) is efficient. Ordinary least squares lets a handful of long, volatile orders set the coefficients.</li>
+    <li><strong>Clustering.</strong> Orders on the same day share the same market moves, and for a portfolio trading mostly on one side they share them with the same sign. The errors are correlated within a day, and the effective sample size is closer to the number of days than to the number of orders. With \(m\) orders per day and intra-day error correlation \(\rho\), naive standard errors are too small by roughly \(\sqrt{1+(m-1)\rho}\): about 2.4× for \(m=50\), \(\rho=0.1\). Use cluster-robust standard errors by day, or two-way by day and stock (<a class="cite" href="#ref-cameron2015">Cameron &amp; Miller 2015</a>).</li>
+  </ul>
+  <pre data-label="Python"><code class="language-python">import numpy as np
+import pandas as pd
+import statsmodels.formula.api as smf
+from scipy.stats import norm
+
+# df: one row per parent order, all pre-trade inputs frozen at order creation
+df["sigma_exp_bps"] = df["sigma_fcst_bps"] * np.sqrt(df["horizon_days"] / 3.0)
+df["z"] = (df["is_bps"] - df["pretrade_cost_bps"]) / df["sigma_exp_bps"]
+df["sqrt_impact"] = df["sigma_fcst_bps"] * np.sqrt(df["qty"] / df["adv_fcst"])
+
+fit = smf.wls(
+    "is_bps ~ half_spread_bps + sqrt_impact + mom_signed_bps + C(algo)",
+    data=df,
+    weights=1.0 / df["sigma_exp_bps"] ** 2,
+).fit(cov_type="cluster", cov_kwds={"groups": pd.factorize(df["trade_date"])[0]})
+print(fit.summary())          # C(algo)[T.B] is the attributable algo effect, in bps
+
+def n_per_arm(sigma_bps, delta_bps, alpha=0.05, power=0.80, r2=0.0):
+    """Parent orders per arm to detect a mean cost difference delta_bps (two-sided)."""
+    z = norm.ppf(1 - alpha / 2) + norm.ppf(power)
+    return int(np.ceil(2 * z**2 * sigma_bps**2 * (1 - r2) / delta_bps**2))
+
+n_per_arm(100, 2)             # 39245
+n_per_arm(100, 2, r2=0.75)    # 9812
+
+def cuped(df, y="is_bps", x="mkt_move_bps"):
+    """Variance-reduced outcome. x must not be affected by the treatment, e.g.
+    side * beta * sector-ETF return over a window fixed BEFORE assignment."""
+    theta = df[[y, x]].cov().iloc[0, 1] / df[x].var()       # pooled across arms
+    return df[y] - theta * (df[x] - df[x].mean())</code></pre>
+
+  <h3 id="ch13-pathologies">Seven ways a TCA number lies</h3>
+  <h4>1. Fat tails</h4>
+  <p>Slippage distributions have heavy tails. News, volatility regimes and the occasional order caught in a gap produce outliers far beyond what a normal distribution allows. The sample mean is still the unbiased estimate of what you pay, but its standard error is driven by a few extreme orders, and its value jumps when one of them enters or leaves the sample. Robust location estimates (the median, or a trimmed or winsorized mean) are far more stable under heavy tails. Use them to detect differences and to monitor. Keep the mean for budgeting, and bootstrap its confidence interval rather than trusting \(s/\sqrt n\) in small samples. If the distribution is skewed, the robust estimators target a different quantity from the mean, so report both.</p>
+  <figure class="fig" id="fig-13-2">
+    <div class="controls" id="ctl-13-2"></div>
+    <div class="chart" id="chart-13-2a"></div>
+    <div class="chart" id="chart-13-2b"></div>
+    <figcaption><b>Figure 13.2</b> Fat tails and the choice of estimator. Simulated: a TCA sample of 500 orders with true mean cost 8 bps and noise standard deviation 60 bps, from a Student-t with the chosen degrees of freedom, scaled to that standard deviation (seed 1302 plus the resample count). Top: one sample against a normal density with the same mean and standard deviation. Bottom: the standard error of each estimator across 100 independent samples of 500 orders. With heavy tails (3–4 degrees of freedom) the 10% trimmed mean and the median beat the mean. With normal noise the median is about 25% worse than the mean.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    var histChart = null, seChart = null;
+    MS.controls('#ctl-13-2', [
+      { type: 'select', key: 'nu', label: 'Tail heaviness', value: 3, options: [
+        { value: 3, label: 'Student-t, 3 d.o.f. (heavy)' }, { value: 4, label: 'Student-t, 4 d.o.f.' },
+        { value: 6, label: 'Student-t, 6 d.o.f.' }, { value: 10, label: 'Student-t, 10 d.o.f.' }, { value: 0, label: 'Normal' }] },
+      { type: 'button', key: 'seed', label: 'New sample', value: 0 }
+    ], function (v) {
+      var nu = v.nu, R = MS.rng(1302 + v.seed), sc = nu ? 60 / Math.sqrt(nu / (nu - 2)) : 60;
+      function draw() { return 8 + sc * (nu ? R.studentT(nu) : R.normal()); }
+      function trimmed(x) { var s = x.slice().sort(function (a, b) { return a - b; }); var k = Math.floor(0.1 * s.length); return MS.mean(s.slice(k, s.length - k)); }
+      var sample = [];
+      for (var i = 0; i < 500; i++) sample.push(draw());
+      var means = [], meds = [], trims = [];
+      for (var rep = 0; rep < 100; rep++) {
+        var x = [];
+        for (var j = 0; j < 500; j++) x.push(draw());
+        means.push(MS.mean(x)); meds.push(MS.median(x)); trims.push(trimmed(x));
+      }
+      var dom = [-300, 300], hh = MS.hist(sample, { bins: 60, domain: dom }), w = hh.binWidth;
+      var mu = MS.mean(sample), sd = MS.std(sample);
+      var hSpec = {
+        height: 260,
+        x: { label: 'Implementation shortfall per order (bps)', domain: dom },
+        y: { label: 'Orders' },
+        series: [
+          { name: 'Simulated orders', type: 'bar', data: hh, barWidth: w, color: 1, opacity: 0.75 },
+          { name: 'Normal, same mean and sd', data: MS.linspace(dom[0], dom[1], 200).map(function (t) { return [t, 500 * w * MS.normpdf(t, mu, sd)]; }), color: 'ink', dash: true }
+        ],
+        readout: [
+          { label: 'Mean', value: mu.toFixed(1) + ' bps' },
+          { label: 'Median', value: MS.median(sample).toFixed(1) + ' bps' },
+          { label: '10% trimmed mean', value: trimmed(sample).toFixed(1) + ' bps' },
+          { label: 'Beyond ±300', value: sample.filter(function (t) { return Math.abs(t) > 300; }).length + ' orders' }
+        ]
+      };
+      var sSpec = {
+        height: 200,
+        x: { type: 'band', label: 'Estimator' },
+        y: { label: 'Standard error across 100 samples (bps)', zero: true },
+        series: [{ name: 'Standard error', type: 'bar', labels: true, labelFormat: function (t) { return t.toFixed(2); },
+          data: [['Mean', MS.std(means)], ['Median', MS.std(meds)], ['10% trimmed mean', MS.std(trims)]] }]
+      };
+      if (!histChart) { histChart = MS.chart('#chart-13-2a', hSpec); seChart = MS.chart('#chart-13-2b', sSpec); }
+      else { histChart.update(hSpec); seChart.update(sSpec); }
+    });
+  });
+  </script>
+  <p>With 500 orders and a 60 bps noise standard deviation, the mean's standard error is \(60/\sqrt{500}\approx 2.7\) bps whatever the tails. At 3 degrees of freedom the trimmed mean's is about 2.0–2.2 bps depending on the sample, equivalent to having roughly 50–90% more orders. Under normal noise the median's standard error is \(\sqrt{\pi/2}\approx 1.25\) times the mean's, so robustness has a price when tails are thin.</p>
+
+  <h4>2. Selection bias</h4>
+  <p>Traders do not assign orders to algos at random. Urgent, momentum-driven orders go to aggressive implementation-shortfall algos. Patient, benchmark-driven orders go to VWAP. Hard-to-trade names go to liquidity-seeking algos. A raw comparison then measures the order mix, and the aggressive algo looks expensive because it gets the expensive orders. Regression on observables (size, spread, volatility, momentum, time of day) removes part of the bias. It cannot remove selection on what the trader knows and the data does not, such as an expected news event or a sense that a large seller is in the market. Randomization is the only clean fix.</p>
+  <h4>3. Opportunity cost and cancelled orders</h4>
+  <p>An algo that stops trading when the price runs away from its limit looks excellent on its filled shares and leaves the cost in the unfilled ones. Charge unfilled quantity at the end-of-horizon price, as in the implementation-shortfall decomposition of <a href="#ch01">Chapter 1</a>, or at minimum report completion rates next to cost. The same applies to parent orders cancelled by the trader. Cancellations are not random: they cluster when the price moves away. Excluding them flatters every algo, and it flatters most the ones that are cancelled most.</p>
+  <h4>4. Survivorship</h4>
+  <p>Datasets quietly lose the awkward cases: orders amended mid-flight and re-booked as new parents, symbols delisted or merged, days with outages or data gaps, and orders "excluded as outliers" by a filter written years ago. Each exclusion rule needs an owner and a log line. Count what every filter removes, by algo, and treat a filter that removes more from one algo than another as a red flag.</p>
+  <h4>5. Look-ahead in normalizers</h4>
+  <p>Normalizing by the day's <em>realized</em> volume or volatility leaks the outcome into the regressor. Realized volume includes your own volume and rises on days your trading moved the price. Realized volatility includes your own impact. Both make large-impact orders look smaller or less risky than they were, which biases the square-root coefficient and the \(z\)-scores. Freeze forecasts at order creation: ADV from a trailing window and volatility from an EWMA or GARCH estimate as of the prior close, along with the pre-trade expected cost and the model version that produced it.</p>
+  <h4>6. Benchmark contamination</h4>
+  <p>Your own trades are part of the market VWAP. If you trade a fraction \(\varphi\) of the volume at average price \(\bar p_{\text{you}}\), and the rest trades at \(\bar p_{\text{oth}}\), then \(\VWAP = \varphi\,\bar p_{\text{you}} + (1-\varphi)\,\bar p_{\text{oth}}\), and</p>
+  \[ \bar p_{\text{you}} - \VWAP \;=\; (1-\varphi)\,\big(\bar p_{\text{you}} - \bar p_{\text{oth}}\big). \]
+  <p>At 30% participation you see only 70% of your underperformance against other traders, and your impact has moved the VWAP itself. VWAP slippage is a tracking measure, not a cost measure. Use it to evaluate VWAP algos against their mandate, and use arrival-price shortfall to evaluate cost.</p>
+  <h4>7. Mixing units and horizons</h4>
+  <p>Averages across orders of very different horizons mix costs with different noise. Averages across currencies or price levels without converting to bps mix units. Averages of per-order ratios differ from ratios of sums. None of these errors is subtle, but all of them show up in production reports. Write the aggregation logic once, test it against hand-computed cases, and reuse it everywhere.</p>
+  <div class="callout pitfall">
+    <p class="callout-title">Pitfall</p>
+    <p>"Algo A beat algo B by 4 bps last quarter" is almost never a valid conclusion from observational data. Before believing it, check five things:</p>
+    <ul>
+      <li>Was assignment random? If not, how were orders routed?</li>
+      <li>Are cancelled and unfilled quantities charged?</li>
+      <li>Are the normalizers forecasts or realized values?</li>
+      <li>Are standard errors clustered by day?</li>
+      <li>How many other comparisons were run before this one was reported?</li>
+    </ul>
+  </div>
+
+  <h3 id="ch13-experiments">Experiments: A/B testing execution algorithms</h3>
+  <p>The way out of selection bias is to randomize. The unit of randomization is the parent order: assign each eligible parent to variant A or B by a deterministic hash of its order id, so that assignment is auditable and reproducible. Stratify by liquidity bucket and size if the populations are small, check covariate balance after the fact, and analyze by <em>intent to treat</em>: an order stays in its assigned arm even if the trader overrides the algo. Excluding overrides reintroduces selection.</p>
+  <h4>How many orders?</h4>
+  <p>For a two-sided test at level \(\alpha\) with power \(1-\beta\) to detect a difference \(\delta\) in mean cost, when per-order noise has standard deviation \(\sigma_c\), each arm needs</p>
+  <div class="keyeq">
+    <p class="callout-title">Key equation</p>
+    \[ n \;=\; \frac{2\,\big(z_{1-\alpha/2}+z_{1-\beta}\big)^2\,\sigma_c^2}{\delta^2}. \tag{13.2} \]
+  </div>
+  <p>With \(\alpha = 0.05\) and 80% power, \((1.96+0.84)^2\approx 7.85\). For \(\sigma_c = 100\) bps and \(\delta = 2\) bps, \(n \approx 39{,}000\) parent orders <em>per arm</em>. Halving the detectable difference quadruples the sample. This is why so many execution "improvements" are never properly verified. A desk that trades 500 eligible parent orders a day and randomizes all of them needs about 78,000 orders, or seven months, to test a 2 bps effect.</p>
+  <h4>Variance reduction</h4>
+  <p>Most of \(\sigma_c\) is market movement that has nothing to do with the algo. Remove it and the required sample falls in proportion. The CUPED or control-variate estimator (<a class="cite" href="#ref-deng2013">Deng et al. 2013</a>; <a class="cite" href="#ref-kohavi2020">Kohavi, Tang &amp; Xu 2020</a>) replaces the outcome \(Y\) with</p>
+  \[ Y^{\text{adj}} \;=\; Y - \theta\,(X - \bar X), \qquad \theta = \frac{\Cov(Y,X)}{\Var(X)}, \qquad \Var(Y^{\text{adj}}) = \Var(Y)\,\big(1-\rho_{XY}^2\big), \]
+  <p>where \(X\) is a covariate correlated with \(Y\) and <strong>unaffected by the treatment</strong>. Because \(\theta\) is estimated on both arms pooled and \(X\) does not depend on assignment, the adjusted difference in means stays unbiased. Two covariates work well for execution.</p>
+  <ul>
+    <li><strong>Pre-trade expected cost</strong>, the classic CUPED choice, because it is computed before assignment.</li>
+    <li><strong>Side × beta × sector or index return</strong> over a window fixed before assignment, for example from arrival to the scheduled end time. A single order does not move a sector index, so this covariate is unaffected by the algo, and it absorbs most of the price noise. Do not use the order's <em>actual</em> duration as the window, because the algo controls the duration. Do not use the stock's own return either, because your impact is part of it.</li>
+  </ul>
+  <p>If the covariates explain \(R^2=\rho_{XY}^2 = 0.75\) of the variance, the 39,000 orders per arm become about 9,800.</p>
+  <figure class="fig" id="fig-13-3">
+    <div class="controls" id="ctl-13-3"></div>
+    <div class="chart" id="chart-13-3"></div>
+    <figcaption><b>Figure 13.3</b> Parent orders needed per arm to detect a difference \(\delta\) in mean cost, from equation 13.2, with and without variance reduction. Illustrative: two-sided test at \(\alpha=0.05\), with the per-order noise standard deviation and the variance explained by the CUPED covariate set by the sliders.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    MS.interactive('#chart-13-3', '#ctl-13-3', [
+      { key: 'sigma', label: 'Per-order noise sd', min: 20, max: 200, step: 5, value: 100, fmt: function (v) { return v.toFixed(0) + ' bps'; } },
+      { key: 'r2', label: 'Variance explained by covariate (R²)', min: 0, max: 0.95, step: 0.05, value: 0.75, fmt: function (v) { return v.toFixed(2); } },
+      { type: 'select', key: 'power', label: 'Power', value: 0.8, options: [{ value: 0.8, label: '80%' }, { value: 0.9, label: '90%' }] }
+    ], function (v) {
+      var z = MS.norminv(0.975) + MS.norminv(v.power), k = 2 * z * z;
+      var deltas = MS.logspace(0.5, 20, 80);
+      function n(d, r2) { return Math.ceil(k * v.sigma * v.sigma * (1 - r2) / (d * d)); }
+      var raw = deltas.map(function (d) { return [d, n(d, 0)]; });
+      var adj = deltas.map(function (d) { return [d, n(d, v.r2)]; });
+      return {
+        height: 320,
+        x: { type: 'log', label: 'Detectable difference δ (bps, log scale)', tooltipFormat: function (d) { return d.toFixed(2) + ' bps'; } },
+        y: { type: 'log', label: 'Parent orders per arm (log scale)' },
+        series: [
+          { name: 'Raw outcome', data: raw, color: 2, label: 'end', format: function (t) { return MS.fmt.int(t); } },
+          { name: 'With CUPED adjustment', data: adj, color: 1, label: 'end', format: function (t) { return MS.fmt.int(t); } }
+        ],
+        annotations: [{ type: 'vline', x: 2, label: 'δ = 2 bps' }],
+        readout: [
+          { label: 'n at 2 bps, raw', value: MS.fmt.int(n(2, 0)) },
+          { label: 'n at 2 bps, adjusted', value: MS.fmt.int(n(2, v.r2)) },
+          { label: 'Reduction', value: (1 / Math.max(1e-9, 1 - v.r2)).toFixed(1) + '×' }
+        ]
+      };
+    });
+  });
+  </script>
+  <h4>Paired designs, interference and switchbacks</h4>
+  <p>A tempting way to cancel market noise is to split each parent into two halves and run A and B side by side in the same stock at the same time. The difference between the halves removes the common price move, and the variance collapses. The catch is <strong>interference</strong>. The two halves compete for the same liquidity, each trades against the other's impact, and a passive variant may simply be filled by the aggressive one's flow. The experiment measures A against B in the presence of a twin, which is not how either will run in production. Use split-order designs for tactics whose interaction is negligible, such as venue choices for small child orders, and treat them as screening tools. A <strong>switchback</strong> design alternates the variant per stock across time blocks (days, say), which avoids concurrent interference at the cost of keeping more of the market noise. Combine it with CUPED.</p>
+  <h4>Peeking and intermediate metrics</h4>
+  <p>Checking a running experiment every day and stopping at the first significant result inflates the false-positive rate far above \(\alpha\). Either fix the sample size in advance from equation 13.2, or use a sequential design with an explicit error-spending rule (<a class="cite" href="#ref-kohavi2020">Kohavi, Tang &amp; Xu 2020</a>). Child-order <strong>markouts</strong> (<a href="#ch04">Chapter 4</a>) are attractive intermediate metrics: their horizon is seconds, so their noise is small and they converge quickly. They measure local fill quality, though, not total cost. A tactic that posts more passively improves markouts and can raise parent-level shortfall through opportunity cost and longer exposure. Use markouts to screen variants and as guardrails, and make the final decision on parent-level shortfall.</p>
+
+  <h3 id="ch13-overfitting">Many variants, one history</h3>
+  <p>Research rarely tests one idea. It tests fifty parameter settings on the same year of fills, or in the same simulator, and promotes the best. Under the null that none of them matters, the best of \(N\) independent estimates is expected to sit \(\E[\max_{i\le N} Z_i]\) standard errors above zero: about 2.25 for \(N=50\), the threshold for "significance". The winner's measured improvement is mostly selection. <a class="cite" href="#ref-bailey2014">Bailey et al. 2014</a> quantify the same effect for strategy backtests, and <a class="cite" href="#ref-lopezdeprado2018">López de Prado 2018</a> covers the remedies. The defences are procedural:</p>
+  <ul>
+    <li>Record how many variants were tried.</li>
+    <li>Hold out data that no variant has seen.</li>
+    <li>Correct significance thresholds for the number of comparisons.</li>
+    <li>Confirm the chosen variant with a fresh randomized experiment before it becomes the default.</li>
+  </ul>
+  <div class="callout eng">
+    <p class="callout-title">Engineering note</p>
+    <p>Build TCA as a pure function of logged data. At parent creation, persist:</p>
+    <ul>
+      <li>the decision and arrival timestamps</li>
+      <li>the arrival mid with its source and timestamp</li>
+      <li>the forecast \(\sigma\), ADV and volume curve</li>
+      <li>the pre-trade expected cost and \(\hat\sigma\)</li>
+      <li>the cost-model version</li>
+      <li>the experiment assignment and its hash seed</li>
+    </ul>
+    <p>Never recompute these later from "current" models. Version every benchmark definition. Keep each exclusion rule as code with a per-run count of removed orders. Then any number in any report can be regenerated bit-for-bit, and a change in a result can be traced to a change in data, code or model. Without that you cannot tell any of them apart.</p>
+  </div>
+
+  <div class="takeaways">
+    <h4>Takeaways</h4>
+    <ul>
+      <li>Per-order costs are noise-dominated, with \(\hat\sigma \approx \sigma\sqrt{T/3}\). Compare orders through normalized costs \(z=(c-\hat c)/\hat\sigma\) and inverse-variance weights.</li>
+      <li>Attribute costs with weighted regressions on drivers known at arrival, and cluster standard errors by day. Naive standard errors can be several times too small.</li>
+      <li>Most TCA errors are data errors: selection, uncharged opportunity cost, survivorship, realized-value normalizers and contaminated VWAP benchmarks.</li>
+      <li>Randomize at the parent level. Detecting 2 bps with 100 bps noise takes about 39,000 orders per arm. A treatment-independent covariate (CUPED) can cut that by 4× or more.</li>
+      <li>Beware interference in split-order tests, peeking, markout-only decisions and best-of-N selection. Confirm winners out of sample.</li>
+    </ul>
+  </div>
+</section>

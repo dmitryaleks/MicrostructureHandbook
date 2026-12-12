@@ -1,0 +1,311 @@
+<section class="chapter" id="ch01" data-num="01" data-short="Measuring slippage">
+  <header class="ch-head">
+    <p class="eyebrow"><span class="ch-num">Chapter 01</span><span>Measurement</span></p>
+    <h2>Measuring slippage: benchmarks and implementation shortfall</h2>
+    <p class="lede">You cannot optimize what you measure wrongly, and slippage is easy to measure wrongly. The benchmark you compare fills against decides which costs are visible, which are hidden, and what an algorithm is rewarded for. This chapter defines the standard benchmarks, shows how VWAP hides your own impact, decomposes implementation shortfall into components you can attribute and act on, and lists the data decisions that change the answer by several basis points.</p>
+  </header>
+
+  <h3 id="ch01-benchmarks">Benchmarks and what they reward</h3>
+  <p>A slippage number is always relative to a benchmark price \(p_0\). With side \(d=+1\) for a buy and \(-1\) for a sell, and average fill price \(\bar p\), the convention used throughout this handbook is</p>
+  \[ \text{slippage}_{\text{bps}} \;=\; d\,\frac{\bar p - p_0}{p_0}\times 10^4 , \]
+  <p>so a positive number is a cost. The choice of \(p_0\) is the important decision. The common choices fall into three families. <em>Pre-trade</em> benchmarks are fixed before the first child order is sent. <em>Intra-trade</em> benchmarks average the market over the trading window. <em>Post-trade</em> benchmarks are fixed after the order ends.</p>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Benchmark</th><th>Definition</th><th>What it rewards</th><th>Main weakness</th></tr></thead>
+      <tbody>
+        <tr><td>Decision price</td><td>Price when the portfolio manager decided to trade</td><td>Total cost of implementing the idea, including delays before the desk saw the order</td><td>Timestamp often missing or unreliable</td></tr>
+        <tr><td>Arrival price</td><td>Mid when the parent order reached the execution system</td><td>Low impact and low timing cost from the moment the algorithm had control</td><td>Noisy: dominated by price drift over the horizon</td></tr>
+        <tr><td>Previous close</td><td>Prior day's official close</td><td>Common for orders decided overnight</td><td>Includes the overnight gap, which no algorithm controls</td></tr>
+        <tr><td>Open</td><td>Official opening auction price</td><td>Participating in the open</td><td>Says nothing about cost once the order trades past the open</td></tr>
+        <tr><td>Interval VWAP</td><td>Volume-weighted average price of all trades while the order was active</td><td>Trading in line with market volume</td><td>Self-referential; absorbs your own impact</td></tr>
+        <tr><td>Full-day VWAP</td><td>VWAP over the whole session</td><td>Spreading the order over the day</td><td>Same as interval VWAP, plus unfair to orders that arrive late</td></tr>
+        <tr><td>TWAP</td><td>Time-weighted average of the mid over the window</td><td>Trading evenly in time</td><td>Ignores where the liquidity actually is</td></tr>
+        <tr><td>PWP</td><td>VWAP of market trades from arrival until market volume reaches \(X/\rho\) for a target rate \(\rho\)</td><td>Matching a participation-rate strategy</td><td>Depends on the chosen \(\rho\)</td></tr>
+        <tr><td>Close</td><td>Official closing auction price</td><td>Trading at or near the close; index funds and NAV-tracking mandates</td><td>Your own residual impact moves the benchmark in your favour</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>Formally, over an interval \([t_0,t_1]\) with market trades \((p_j, v_j)\), and over a grid of mid quotes \(m_{t_k}\):</p>
+  \[ \VWAP_{[t_0,t_1]} = \frac{\sum_{j:\,t_j\in[t_0,t_1]} p_j v_j}{\sum_{j:\,t_j\in[t_0,t_1]} v_j}, \qquad \mathrm{TWAP}_{[t_0,t_1]} = \frac{1}{K}\sum_{k=1}^{K} m_{t_k}. \]
+  <p>The participation-weighted price (PWP) is a VWAP whose window is set by volume instead of the clock. It answers "what would a passive \(\rho\)-participation strategy have paid?", which makes it a natural yardstick for POV algorithms (<a href="#ch08">Chapter 8</a>).</p>
+
+  <h3 id="ch01-vwap">VWAP grades you against yourself</h3>
+  <p>Suppose your order is a fraction \(\varphi\) of all volume traded during its interval. Split the market VWAP into your trades, at average \(\bar p\), and everyone else's, at average \(\bar p_{\text{oth}}\):</p>
+  \[ \VWAP = \varphi\,\bar p + (1-\varphi)\,\bar p_{\text{oth}} \quad\Longrightarrow\quad \bar p - \VWAP = (1-\varphi)\,\bigl(\bar p - \bar p_{\text{oth}}\bigr). \tag{1.1} \]
+  <p>Two consequences follow directly.</p>
+  <ul>
+    <li><strong>Large orders converge to zero slippage.</strong> As \(\varphi\to 1\), the factor \(1-\varphi\) drives VWAP slippage to zero whatever price you paid. An order that is 40% of the interval's volume can be executed terribly and still report a small number.</li>
+    <li><strong>Impact is invisible.</strong> \(\bar p - \bar p_{\text{oth}}\) compares your fills with other people's fills <em>in the same window</em>. If your buying lifts the price by 30 bps, the other traders also buy and sell at prices lifted by about 30 bps, so the impact cancels in the difference. What remains is the spread and temporary cost you paid relative to them.</li>
+  </ul>
+  <p>VWAP is also gameable. An algorithm that trades exactly in proportion to market volume achieves near-zero tracking error by construction, regardless of cost. A broker who knows the client is measured on VWAP has no reason to finish early when the client's alpha is decaying. A broker offering a guaranteed VWAP has an incentive to pre-position. None of this makes VWAP useless. It is the right benchmark when the mandate really is "trade with the market today", and its low variance makes it a sensitive test of tactic-level quality. It is the wrong benchmark for judging whether the order should have been traded faster or slower.</p>
+
+  <h3 id="ch01-shortfall">Implementation shortfall, decomposed</h3>
+  <p><a class="cite" href="#ref-perold1988">Perold 1988</a> defined implementation shortfall (IS) as the difference between a <em>paper portfolio</em>, which trades the full quantity \(X\) at the decision price \(p_d\) at no cost, and the real portfolio. Let fills be \((p_i, q_i)\) with \(\sum_i q_i \le X\), let \(p_a\) be the arrival mid, \(p_{\text{end}}\) the price used to value the unfilled remainder (usually the close, or the mid when the order was cancelled), and \(F\) the explicit fees. Marking both portfolios at \(p_{\text{end}}\):</p>
+  \[ \IS \;=\; d\Bigl[\textstyle\sum_i q_i\,(p_i - p_d) \;+\; \bigl(X-\sum_i q_i\bigr)(p_{\text{end}} - p_d)\Bigr] + F . \]
+  <p>Adding and subtracting \(p_a\) splits this into components that belong to different owners:</p>
+  <div class="keyeq">
+    <p class="callout-title">Key equation · IS decomposition</p>
+    \[ \IS = \underbrace{d\,(p_a-p_d)\,X}_{\text{delay}} \;+\; \underbrace{\sum_i d\,q_i\,(p_i-p_a)}_{\text{trading}} \;+\; \underbrace{d\,\Bigl(X-\sum_i q_i\Bigr)(p_{\text{end}}-p_a)}_{\text{opportunity}} \;+\; F , \qquad \IS_{\text{bps}} = \frac{\IS}{X\,p_d}\times 10^4. \tag{1.2} \]
+  </div>
+  <p>Expanding the right-hand side recovers the definition exactly, so the components always sum to the total. Some desks charge delay only on filled shares and measure opportunity from \(p_d\) instead of \(p_a\). That variant sums to the same total but moves cost between the delay and opportunity buckets, so state which one your reports use.</p>
+  <p>The trading component can be split again using the mid \(m_{t_i}\) prevailing at each fill:</p>
+  \[ \sum_i d\,q_i\,(p_i-p_a) = \underbrace{\sum_i d\,q_i\,(p_i-m_{t_i})}_{\text{spread and temporary impact}} + \underbrace{\sum_i d\,q_i\,(m_{t_i}-p_a)}_{\text{drift: market move and permanent impact}} . \]
+  <p>The first term is what the tactic layer controls: how much of the spread was paid and how hard each child pushed on the book. The second mixes the market's own move with the permanent impact of earlier child orders, and only a model can separate the two (<a href="#ch05">Chapter 5</a>, <a href="#ch06">Chapter 6</a>).</p>
+
+  <h4>A worked example</h4>
+  <p>Buy \(X = 200{,}000\) shares. The decision price is $40.00, and the order reaches the algorithm when the mid is $40.02. The algorithm buys 160,000 shares at an average of $40.10, at moments when the mid averaged $40.055. It is cancelled at the close with 40,000 shares unfilled, and the close is $40.30. Commissions are $0.0025 per share. The paper notional is \(X p_d =\) $8,000,000.</p>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Component</th><th>Dollars</th><th class="num">bps of \(X p_d\)</th></tr></thead>
+      <tbody>
+        <tr><td>Delay: \((40.02-40.00)\times 200{,}000\)</td><td>$4,000</td><td class="num">5.0</td></tr>
+        <tr><td>Spread and temporary impact: \((40.10-40.055)\times160{,}000\)</td><td>$7,200</td><td class="num">9.0</td></tr>
+        <tr><td>Drift during execution: \((40.055-40.02)\times160{,}000\)</td><td>$5,600</td><td class="num">7.0</td></tr>
+        <tr><td>Opportunity: \((40.30-40.02)\times 40{,}000\)</td><td>$11,200</td><td class="num">14.0</td></tr>
+        <tr><td>Fees: \(0.0025\times160{,}000\)</td><td>$400</td><td class="num">0.5</td></tr>
+        <tr><td><b>Implementation shortfall</b></td><td><b>$28,400</b></td><td class="num"><b>35.5</b></td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>Check against the definition: \(160{,}000\times(40.10-40.00) + 40{,}000\times(40.30-40.00) + 400 = 28{,}400\). The arrival-price slippage of the fills alone is \((40.10-40.02)/40.02 \approx 20\) bps, a number many reports would stop at. It misses the delay and the unfilled shares, which together are more than half the total.</p>
+  <figure class="fig" id="fig-1-1">
+    <div class="chart" id="chart-1-1"></div>
+    <figcaption><b>Figure 1.1</b> Implementation shortfall waterfall for the worked example (illustrative numbers). Each bar adds one component of equation (1.2), with the trading component split into spread/temporary impact and drift. Total: 35.5 bps of the paper notional.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    MS.chart('#chart-1-1', {
+      height: 290,
+      x: { type: 'band' },
+      y: { label: 'bps of paper notional', format: function (v) { return v.toFixed(0); } },
+      series: [
+        { name: 'Component', type: 'bar', color: 1, labels: true, labelFormat: function (v) { return v.toFixed(1); },
+          format: function (v) { return v.toFixed(1) + ' bps'; },
+          data: [['Delay', 0, 5], ['Spread + temp. impact', 5, 14], ['Drift', 14, 21], ['Opportunity', 21, 35], ['Fees', 35, 35.5]] },
+        { name: 'Total', type: 'bar', color: 'ink', labels: true, labelFormat: function (v) { return v.toFixed(1); },
+          format: function (v) { return v.toFixed(1) + ' bps'; }, data: [['Total IS', 35.5]] }
+      ]
+    });
+  });
+  </script>
+
+  <h3 id="ch01-simulation">One execution, five answers</h3>
+  <p>The same fills produce very different slippage numbers against different benchmarks. The simulation below buys a parent order at a fixed participation rate \(\rho\) of market volume, starting at 10:00. The unaffected price is a random walk with 2% daily volatility. Our buying adds a concave impact that grows like the square root of the executed quantity (<a href="#ch05">Chapter 5</a>), and after completion it relaxes to two thirds of its peak (<a href="#ch06">Chapter 6</a>). Each fill pays a 2 bps half-spread plus a temporary premium that grows with \(\sqrt{\rho}\). Other participants trade at the impacted mid.</p>
+  <figure class="fig" id="fig-1-2">
+    <div class="controls" id="ctl-1-2"></div>
+    <div class="chart" id="chart-1-2"></div>
+    <figcaption><b>Figure 1.2</b> Simulated buy order on one day. Model: 390 one-minute steps, U-shaped market volume with 5M shares ADV, unaffected price a random walk with σ = 2%/day. Mid impact \(0.5\,\sigma\sqrt{Q_t/V}\) while trading, decaying to 2/3 of peak with a 30-minute time constant. Fill premium 2 bps + \(0.15\,\sigma\sqrt{\rho}\). Child flow follows market volume with ±60% minute-to-minute noise. The shaded band is the trading interval. Unfilled shares at the close are charged opportunity cost at the closing price. Raise the order size at low participation to see the order fail to complete.</figcaption>
+  </figure>
+
+  <p>Three patterns show up for almost any seed. Slippage against interval VWAP is small and stable, because the benchmark rises with your own impact. Slippage against the close hides your impact. In this model the close still carries about two thirds of your peak impact, which is roughly the impact already embedded in your average fill (the average of \(\sqrt{q}\) over the order is two thirds of its final value). The impact cancels, and what remains is the spread, the temporary premium and whatever the price did after you finished, so the number is often negative. A trader measured on the close is not charged for the impact they cause. Slippage against arrival is the only number that charges the impact, and it is also the noisiest, because it includes all the price drift over the horizon. At low participation the order may not finish. The fills then look cheap against arrival, but full IS, which prices the unfilled remainder at the close, can be much larger.</p>
+
+  <figure class="fig" id="fig-1-3">
+    <div class="controls" id="ctl-1-3"></div>
+    <div class="chart" id="chart-1-3"></div>
+    <figcaption><b>Figure 1.3</b> Each point is one simulated order: 300 orders of 5% ADV at 10% participation, same model as Figure 1.2 with independent price paths. Horizontal axis: slippage of the fills against arrival. Vertical axis: slippage against interval VWAP. Increase the impact prefactor: the arrival cloud shifts right by the added impact, while VWAP slippage stays near \((1-\rho)\) times the fill premium. VWAP is far less dispersed and blind to impact.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    /* Shared simulation for Figures 1.2 and 1.3 (simulated; see captions). */
+    var N = 390, START = 30, V = 5e6, S0 = 50, HALF = 2e-4;
+    var U = (function () {
+      var u = [], tot = 0;
+      for (var t = 0; t < N; t++) { var w = 0.6 + 1.6 * Math.exp(-t / 25) + 1.2 * Math.exp(-(N - 1 - t) / 20); u.push(w); tot += w; }
+      return u.map(function (w) { return w / tot; });
+    })();
+
+    function simulate(o, keepPath) {
+      var rng = MS.rng(o.seed), sigma = 0.02, sigMin = sigma / Math.sqrt(N);
+      var X = o.size * V, rho = o.rho;
+      var S = S0, m = S0, done = 0, own = 0, ownNot = 0, peak = 0, tEnd = -1, pa = NaN;
+      var intVol = 0, intNot = 0, dayVol = 0, dayNot = 0;
+      var unaff = [], mid = [];
+      for (var t = 0; t < N; t++) {
+        if (t === START) pa = S;
+        var vOth = V * U[t] * (0.6 + 0.8 * rng());
+        var n = 0;
+        /* our child flow tracks market volume with noise; others trade around the mid */
+        if (t >= START && done < X) n = Math.min(X - done, vOth * rho / (1 - rho) * (0.4 + 1.2 * rng()));
+        var othPx = 1 + HALF * (rng() - 0.5);
+        done += n;
+        var I;
+        if (tEnd < 0) {
+          I = o.Y * sigma * Math.sqrt(done / V);
+          if (n > 0 && done >= X - 1e-6) { tEnd = t; peak = I; }
+        } else {
+          I = peak * (2 / 3 + (1 / 3) * Math.exp(-(t - tEnd) / 30));
+        }
+        m = S * (1 + I);
+        if (n > 0) {
+          var pOwn = m * (1 + HALF + 0.15 * sigma * Math.sqrt(rho));
+          own += n; ownNot += n * pOwn;
+          intVol += n + vOth; intNot += n * pOwn + vOth * m * othPx;
+          dayVol += n; dayNot += n * pOwn;
+        }
+        dayVol += vOth; dayNot += vOth * m * othPx;
+        if (keepPath) { unaff.push([t, S]); mid.push([t, m]); }
+        S += S0 * sigMin * rng.normal();
+      }
+      var pbar = own > 0 ? ownNot / own : NaN;
+      var close = m;
+      var bp = function (a, b) { return isFinite(a) && isFinite(b) && b > 0 ? (a - b) / b * 1e4 : NaN; };
+      return {
+        unaff: unaff, mid: mid, pa: pa, pbar: pbar, close: close, filled: own / X,
+        tEnd: tEnd < 0 ? N - 1 : tEnd, done: tEnd >= 0,
+        vwapInt: intVol > 0 ? intNot / intVol : NaN, vwapDay: dayNot / dayVol,
+        vsArr: bp(pbar, pa), vsInt: bp(pbar, intVol > 0 ? intNot / intVol : NaN), vsDay: bp(pbar, dayNot / dayVol), vsClose: bp(pbar, close),
+        IS: (own * (pbar - pa) + (X - own) * (close - pa)) / (X * pa) * 1e4
+      };
+    }
+    function clock(t) {
+      var mins = 570 + Math.round(t), h = Math.floor(mins / 60), mm = mins % 60;
+      return h + ':' + (mm < 10 ? '0' : '') + mm;
+    }
+    var f1 = function (v) { return isFinite(v) ? v.toFixed(1) + ' bps' : '–'; };
+
+    MS.interactive('#chart-1-2', '#ctl-1-2', [
+      { key: 'rho', label: 'Participation rate ρ', min: 2, max: 30, step: 1, value: 10, fmt: function (v) { return v.toFixed(0) + '%'; } },
+      { key: 'size', label: 'Order size, % of ADV', min: 1, max: 20, step: 1, value: 6, fmt: function (v) { return v.toFixed(0) + '%'; } },
+      { type: 'button', key: 'seed', label: 'New price path', value: 11 }
+    ], function (v) {
+      var r = simulate({ seed: v.seed, rho: v.rho / 100, size: v.size / 100, Y: 0.5 }, true);
+      var seg = function (val) { return [[START, val], [r.tEnd, val]]; };
+      var ann = [
+        { type: 'region', x0: START, x1: r.tEnd, label: r.done ? 'our order' : 'our order (unfinished)' },
+        { type: 'hline', y: r.pa, label: 'arrival', align: 'left' },
+        { type: 'point', x: N - 1, y: r.close, label: 'close', color: 'ink' }
+      ];
+      return {
+        height: 320,
+        x: { label: 'Time of day', domain: [0, N - 1], format: clock, tickValues: [0, 60, 120, 180, 240, 300, 360] },
+        y: { label: 'Price ($)', format: function (p) { return p.toFixed(2); }, tooltipFormat: function (p) { return '$' + p.toFixed(3); } },
+        series: [
+          { name: 'Unaffected price', data: r.unaff, color: 'muted', dash: true, width: 1.5 },
+          { name: 'Mid incl. our impact', data: r.mid, color: 'buy' },
+          { name: 'Our average fill', data: isFinite(r.pbar) ? seg(r.pbar) : [], color: 'ink' },
+          { name: 'Interval VWAP', data: isFinite(r.vwapInt) ? seg(r.vwapInt) : [], color: 3 }
+        ],
+        annotations: ann,
+        readout: [
+          { label: 'Filled', value: (r.filled * 100).toFixed(0) + '%' },
+          { label: 'vs arrival', value: f1(r.vsArr) },
+          { label: 'vs interval VWAP', value: f1(r.vsInt) },
+          { label: 'vs day VWAP', value: f1(r.vsDay) },
+          { label: 'vs close', value: f1(r.vsClose) },
+          { label: 'Full IS', value: f1(r.IS) }
+        ]
+      };
+    });
+
+    MS.interactive('#chart-1-3', '#ctl-1-3', [
+      { key: 'Y', label: 'Impact prefactor Y', min: 0, max: 1.2, step: 0.1, value: 0.5, fmt: function (v) { return v.toFixed(1); } }
+    ], function (v) {
+      var pts = [], xa = [], xv = [];
+      for (var k = 0; k < 300; k++) {
+        var r = simulate({ seed: 1000 + k, rho: 0.10, size: 0.05, Y: v.Y }, false);
+        if (isFinite(r.vsArr) && isFinite(r.vsInt)) { pts.push([r.vsArr, r.vsInt]); xa.push(r.vsArr); xv.push(r.vsInt); }
+      }
+      var ma = MS.mean(xa), mv = MS.mean(xv);
+      return {
+        height: 320,
+        x: { label: 'Slippage vs arrival (bps)', domain: [-300, 350] },
+        y: { label: 'Slippage vs interval VWAP (bps)', domain: [-10, 30] },
+        series: [{ name: 'Simulated orders', type: 'scatter', data: pts, color: 1, r: 3, opacity: 0.6 }],
+        annotations: [
+          { type: 'vline', x: ma, label: 'mean vs arrival' },
+          { type: 'hline', y: mv, label: 'mean vs VWAP' }
+        ],
+        readout: [
+          { label: 'vs arrival', value: ma.toFixed(1) + ' ± ' + MS.std(xa).toFixed(0) + ' bps' },
+          { label: 'vs interval VWAP', value: mv.toFixed(1) + ' ± ' + MS.std(xv).toFixed(1) + ' bps' }
+        ]
+      };
+    });
+  });
+  </script>
+
+  <h3 id="ch01-objective">The benchmark picks the objective</h3>
+  <p>Every benchmark implies an optimization problem, whether or not anyone wrote it down. An algorithm tuned to look good against a benchmark solves that benchmark's problem.</p>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Benchmark</th><th>Implied objective</th><th>Resulting behaviour</th><th>Risk it ignores</th></tr></thead>
+      <tbody>
+        <tr><td>Interval or day VWAP</td><td>Minimize \(\E\bigl[(\bar p-\VWAP)^2\bigr]\)</td><td>Trade in proportion to forecast volume (<a href="#ch08">Chapter 8</a>)</td><td>Price drift and own impact relative to arrival</td></tr>
+        <tr><td>Arrival / IS</td><td>Minimize \(\E[\IS] + \lambda\Var[\IS]\)</td><td>Front-loaded schedules whose urgency depends on \(\lambda\) (<a href="#ch07">Chapter 7</a>)</td><td>None by construction, but very noisy to evaluate (<a href="#ch13">Chapter 13</a>)</td></tr>
+        <tr><td>Close</td><td>Minimize \(\E\bigl[(\bar p - p_{\text{close}})^2\bigr]\)</td><td>Back-loaded trading, large share in the closing auction</td><td>Impact on the close itself; drift from arrival</td></tr>
+        <tr><td>PWP at rate \(\rho\)</td><td>Match a passive participation strategy</td><td>POV with discretion around the target rate</td><td>Schedule-level timing risk</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>The variance column matters as much as the mean. Slippage against VWAP has a standard deviation of a few basis points for liquid names, so small tactic changes are detectable with modest samples. Slippage against arrival carries the price variance over the horizon, roughly \(\sigma\sqrt{T/3}\) for a linear schedule (<a href="#ch00">Chapter 0</a>): about 80 bps for a half-day order in a 2%-volatility stock, and about 115 bps for a full-day order. Comparing algorithms on arrival slippage therefore needs thousands of orders and careful variance reduction (<a href="#ch13">Chapter 13</a>). A common and sensible practice is to report IS as the headline metric, to use VWAP or markout-based metrics to diagnose the tactic layer, and to never compare algorithms that were measured against different benchmarks.</p>
+  <div class="callout key">
+    <p class="callout-title">Key result</p>
+    <p>Benchmarks that are computed from the market during or after your trading (interval VWAP, close) move with your own impact, so they reward impact you caused. Only pre-trade benchmarks (decision, arrival) charge you for it. Use pre-trade benchmarks to decide <em>how fast</em> to trade, and intra-trade benchmarks to judge <em>how well</em> each slice was traded.</p>
+  </div>
+
+  <h3 id="ch01-production">Computing it in production</h3>
+  <p>The arithmetic of equation (1.2) is trivial. The hard part is the inputs. A minimal implementation takes a parent record and its fills:</p>
+  <pre data-label="Python"><code class="language-python">import numpy as np
+import pandas as pd
+
+def is_decomposition(parent: dict, fills: pd.DataFrame) -> pd.Series:
+    """Implementation shortfall components in bps of the paper notional X * p_decision.
+
+    parent: side (+1 buy / -1 sell), qty (X), px_decision, mid_arrival, px_end (close or cancel mid)
+    fills:  columns qty, px, fee (currency, positive = paid, negative = rebate), mid_at_fill
+    """
+    d, X = parent["side"], parent["qty"]
+    p_d, p_a, p_end = parent["px_decision"], parent["mid_arrival"], parent["px_end"]
+    q = fills["qty"].to_numpy(float)
+    p = fills["px"].to_numpy(float)
+    m = fills["mid_at_fill"].to_numpy(float)
+    filled = q.sum()
+    if filled > X * (1 + 1e-9):
+        raise ValueError("overfill: check amendments and busted trades")
+
+    notional = X * p_d
+    comp = {
+        "delay":       d * (p_a - p_d) * X,
+        "spread_temp": d * np.sum(q * (p - m)),        # paid vs the mid at each fill
+        "drift":       d * np.sum(q * (m - p_a)),      # market move + permanent impact
+        "opportunity": d * (X - filled) * (p_end - p_a),
+        "fees":        fills["fee"].sum(),
+    }
+    out = pd.Series(comp) / notional * 1e4
+    out["total"] = out.sum()
+    out["fill_rate"] = filled / X
+    return out
+</code></pre>
+  <div class="callout eng">
+    <p class="callout-title">Engineering note · inputs that change the answer</p>
+    <ul>
+      <li><strong>Arrival timestamp.</strong> Define arrival as the time the parent was <em>accepted</em> by the execution system, not the time the first child was sent. A scheduler that waits 90 seconds before its first child should be charged for the drift in those 90 seconds. Log OMS receipt, algo acceptance and first-child times separately so that either definition can be reproduced.</li>
+      <li><strong>Mid, not last trade.</strong> The last print can be stale, an odd lot, or an off-exchange trade reported late. Use the prevailing mid at the arrival timestamp, taken as-of strictly before it.</li>
+      <li><strong>Which quotes.</strong> Consolidated (SIP) quotes lag direct feeds by tens to hundreds of microseconds and exclude some odd-lot liquidity. Pick one source for both arrival and fill mids, and record which it was. Mixing a direct-feed arrival with SIP fill mids creates spurious drift.</li>
+      <li><strong>The unfilled remainder.</strong> Choose \(p_{\text{end}}\) by rule: the mid at cancellation for cancelled orders, the close for orders expiring at the end of the day. If the order is re-sent the next day as a new parent, link the two, or the opportunity cost disappears from both.</li>
+      <li><strong>Amendments.</strong> Size increases mid-order change \(X\). Book each increment as a child parent with its own arrival price, or the delay and opportunity buckets become meaningless.</li>
+      <li><strong>Corporate actions and currency.</strong> Adjust \(p_d\), \(p_a\) and fills for splits and dividends that go ex during the order. Compute bps in the instrument's currency before converting notionals.</li>
+      <li><strong>Fees and rebates.</strong> Book access fees, rebates, clearing and regulatory fees per fill, using the venue's fee tier at the time of trading. A rebate is a negative fee. Report slippage both with and without fees: routing decisions trade one against the other (<a href="#ch11">Chapter 11</a>).</li>
+    </ul>
+  </div>
+  <div class="callout pitfall">
+    <p class="callout-title">Pitfall · four common errors</p>
+    <ul>
+      <li><strong>Normalizing by filled notional.</strong> Dividing by \(\sum q_i p_i\) instead of \(X p_d\) makes partially filled orders look cheaper and silently drops the opportunity cost.</li>
+      <li><strong>Sign errors on sells.</strong> Forgetting \(d\) turns sell-side costs into savings. Unit-test the decomposition with a symmetric buy/sell pair.</li>
+      <li><strong>Including your own trades inconsistently in VWAP.</strong> Interval VWAP with your fills is the standard definition. VWAP without them is also used. Pick one and say which: at 20% participation they differ by a fifth of the fill premium.</li>
+      <li><strong>Averaging bps across orders with equal weights.</strong> Small orders dominate the count and large orders dominate the dollars. Report both, weighted by notional and unweighted, because they answer different questions (<a href="#ch13">Chapter 13</a>).</li>
+    </ul>
+  </div>
+
+  <div class="takeaways">
+    <h4>Takeaways</h4>
+    <ul>
+      <li>Report slippage in bps with positive = cost, normalized by the <em>intended</em> notional \(X p_d\).</li>
+      <li>Implementation shortfall splits into delay, spread and temporary impact, drift, opportunity and fees. The components sum exactly and map to different owners.</li>
+      <li>VWAP slippage equals \((1-\varphi)(\bar p-\bar p_{\text{oth}})\): it shrinks with your participation and does not see your impact. The close rewards residual impact.</li>
+      <li>The benchmark defines the objective. Use arrival/IS to choose urgency, and low-variance intra-trade metrics to diagnose tactics.</li>
+      <li>Most measurement errors are data decisions: arrival timestamp, quote source, pricing of unfilled shares, amendments and fees.</li>
+    </ul>
+  </div>
+</section>

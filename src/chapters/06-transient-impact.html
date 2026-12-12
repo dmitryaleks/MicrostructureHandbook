@@ -1,0 +1,279 @@
+<section class="chapter" id="ch06" data-num="06" data-short="Impact II: transient impact">
+  <header class="ch-head">
+    <p class="eyebrow"><span class="ch-num">Chapter 06</span><span>Market impact</span></p>
+    <h2>Market impact II: transient impact</h2>
+    <p class="lede">The square-root law of <a href="#ch05">Chapter 5</a> describes impact at one moment, the end of a metaorder. A scheduler needs the whole path: how impact builds while you trade, how fast it fades when you pause, and how much is still in the price tomorrow. Those dynamics decide whether front-loading, pausing or finishing in the auction saves money. This chapter introduces the propagator framework that connects order flow to prices over time, shows how to estimate it, solves the classic resilient-book execution problem, and states the consistency conditions that keep impact models from recommending nonsense.</p>
+  </header>
+
+  <h3 id="ch06-lifecycle">Impact has a life cycle</h3>
+  <p>Large datasets of metaorders show a consistent shape (<a class="cite" href="#ref-moro2009">Moro et al. 2009</a>; <a class="cite" href="#ref-bacry2015">Bacry et al. 2015</a>). During execution, impact rises concavely, roughly as the square root of the quantity executed so far. When the metaorder stops, the price relaxes. Within a time comparable to the execution itself it falls to roughly two thirds of the peak, and then it keeps decaying slowly over hours and days (<a class="cite" href="#ref-brokmann2015">Brokmann et al. 2015</a>).</p>
+  <p>The two-thirds level has a simple economic reading (<a class="cite" href="#ref-farmer2013">Farmer et al. 2013</a>). Liquidity providers sold to the metaorder at an average price \(\tfrac23 I\) above the arrival price, by the averaging argument of <a href="#ch05">Chapter 5</a>. If, after relaxation, the price settles at \(p_0+I_{\text{perm}}\), the providers' average profit is \(\tfrac23 I-I_{\text{perm}}\). Competition among providers drives that profit towards zero, which gives \(I_{\text{perm}}\approx\tfrac23 I\). Under this <em>fair pricing</em> condition, the price a metaorder pays on average is the price it permanently leaves behind.</p>
+  <p>Three consequences matter for execution:</p>
+  <ul>
+    <li><strong>You pay the average, not the peak.</strong> The cost of an execution is the impact accumulated while you trade, net of what has already decayed. Faster decay means cheaper slow execution.</li>
+    <li><strong>Orders interact.</strong> Residual impact from this morning's child orders is still in the price this afternoon. A multi-day order pays tomorrow for part of today's footprint.</li>
+    <li><strong>Pauses have value.</strong> If impact decays over tens of minutes, a pause lets the price relax before you resume. Whether that is worth the timing risk depends on the decay kernel.</li>
+  </ul>
+  <figure class="fig" id="fig-6-1">
+    <div class="controls" id="ctl-6-1"></div>
+    <div class="chart" id="chart-6-1"></div>
+    <figcaption><b>Figure 6.1</b> Impact path of a constant-rate metaorder under two decay kernels, each normalized by its own peak. Simulated with linear instantaneous impact: \(I(t)=v\int_0^{\min(t,T)}G(t-s)\,ds\), where \(G(\tau)=G_\infty+(1-G_\infty)\,g(\tau)\). The exponential kernel uses \(g=e^{-\tau/\tau_e}\). The power-law kernel uses \(g=(1+\tau/\tau_0)^{-\beta}\) with \(\tau_0=1\) minute. \(G_\infty\) is the permanent share of each unit of impact. The dashed line marks the roughly two-thirds level reported empirically.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    MS.interactive('#chart-6-1', '#ctl-6-1', [
+      { key: 'T', label: 'Metaorder duration', min: 10, max: 240, step: 5, value: 60, fmt: function (v) { return v.toFixed(0) + ' min'; } },
+      { key: 'tau', label: 'Exponential decay time τₑ', min: 5, max: 120, step: 5, value: 30, fmt: function (v) { return v.toFixed(0) + ' min'; } },
+      { key: 'beta', label: 'Power-law exponent β', min: 0.2, max: 0.9, step: 0.05, value: 0.5, fmt: function (v) { return v.toFixed(2); } },
+      { key: 'ginf', label: 'Permanent share G∞', min: 0, max: 0.8, step: 0.05, value: 0.3, fmt: function (v) { return v.toFixed(2); } }
+    ], function (v) {
+      var T = v.T, g = v.ginf, t0 = 1;
+      function Kexp(u) { return g * u + (1 - g) * v.tau * (1 - Math.exp(-u / v.tau)); }
+      function Kpow(u) { return g * u + (1 - g) * t0 / (1 - v.beta) * (Math.pow(1 + u / t0, 1 - v.beta) - 1); }
+      function path(K) {
+        var peak = K(T);
+        return MS.linspace(0, 4 * T, 241).map(function (t) {
+          var I = t <= T ? K(t) : K(t) - K(t - T);
+          return [t, I / peak];
+        });
+      }
+      var pe = path(Kexp), pp = path(Kpow);
+      var after = function (K) { return (K(2 * T) - K(T)) / K(T); };
+      return {
+        height: 320,
+        x: { label: 'Minutes since the metaorder started' },
+        y: { label: 'Impact / peak impact', domain: [0, 1.05] },
+        series: [
+          { name: 'Exponential kernel', data: pe, color: 1, label: 'end' },
+          { name: 'Power-law kernel', data: pp, color: 3, label: 'end' }
+        ],
+        annotations: [
+          { type: 'vline', x: T, label: 'metaorder ends' },
+          { type: 'hline', y: 2 / 3, label: '≈ ⅔ of peak' }
+        ],
+        readout: [
+          { label: 'At end + T: exponential', value: (100 * after(Kexp)).toFixed(0) + '%' },
+          { label: 'power law', value: (100 * after(Kpow)).toFixed(0) + '%' },
+          { label: 'Long-run: exp / power', value: (100 * g * T / Kexp(T)).toFixed(0) + '% / ' + (100 * g * T / Kpow(T)).toFixed(0) + '%' }
+        ]
+      };
+    });
+  });
+  </script>
+  <p>The two kernels can produce similar peaks and very different tails. The exponential kernel forgets quickly and then sits flat at its permanent level. The power-law kernel drops fast at first and then lingers for a long time, which is the pattern seen in data. Choosing between them is a calibration question with direct consequences for scheduling, as the Obizhaeva–Wang section below shows.</p>
+
+  <h3 id="ch06-propagator">The propagator model</h3>
+  <p>The propagator model (<a class="cite" href="#ref-bouchaud2004">Bouchaud et al. 2004</a>) writes the mid-price in event time, with \(t\) counting trades, as a linear superposition of the decaying impacts of all past trades:</p>
+  <div class="keyeq">
+    <p class="callout-title">Key equation</p>
+    \[ m_t \;=\; m_0 \;+\; \sum_{s&lt;t} G(t-s)\,\varepsilon_s \;+\; \sum_{s&lt;t}\xi_s , \tag{6.1} \]
+  </div>
+  <p>where \(\varepsilon_s=\pm1\) is the sign of trade \(s\), \(G(\ell)\) is the <em>propagator</em> (the impact of one trade \(\ell\) trades later) and \(\xi_s\) is news unrelated to order flow. A common refinement replaces \(\varepsilon_s\) by \(\varepsilon_s f(v_s)\) with a concave volume function such as \(\log v_s\).</p>
+  <h4>Why the propagator must decay</h4>
+  <p>Trade signs are strongly predictable. Their autocorrelation decays as a power law,</p>
+  \[ C(\ell)\;=\;\E[\varepsilon_t\,\varepsilon_{t+\ell}]\;\sim\;c\,\ell^{-\gamma},\qquad 0&lt;\gamma&lt;1, \]
+  <p>with \(\gamma\) often near ½, so the sum of autocorrelations diverges. This is <em>long memory</em> (<a class="cite" href="#ref-lillo2004">Lillo &amp; Farmer 2004</a>). Its main source is order splitting (<a class="cite" href="#ref-lillo2005">Lillo, Mike &amp; Farmer 2005</a>). If metaorder sizes have a Pareto tail, \(\Prob(N&gt;n)\sim n^{-\alpha}\) with \(1&lt;\alpha&lt;2\), and each metaorder is executed as a run of same-sign child trades interleaved with other metaorders, then \(\gamma=\alpha-1\). Heavy-tailed institutional order sizes produce long-memory trade signs.</p>
+  <p>Long memory creates a puzzle. If each trade moved the price permanently by a fixed amount, predictable signs would make price changes predictable, and prices would be superdiffusive. Power counting on (6.1) shows how a decaying propagator resolves it. If \(G(\ell)\sim\ell^{-\beta}\), the variance of the price change over \(t\) trades is dominated by</p>
+  \[ \Var(m_t-m_0)\;\approx\;\sum_{s,s'\le t}G(t-s)\,G(t-s')\,C(|s-s'|)\;\sim\;t^2\cdot t^{-2\beta}\cdot t^{-\gamma}\;=\;t^{\,2-2\beta-\gamma}. \]
+  <p>Prices are diffusive (variance linear in \(t\)) only if \(2-2\beta-\gamma=1\), that is</p>
+  \[ \beta\;=\;\frac{1-\gamma}{2}. \]
+  <p>The market keeps prices close to a martingale by letting the impact of predictable flow decay at exactly the rate that cancels its predictability. Liquidity providers who anticipate the continuation of a run of buys raise their offers less with each additional buy. Empirically the fitted \(\beta\) is close to \((1-\gamma)/2\) (<a class="cite" href="#ref-bouchaud2004">Bouchaud et al. 2004</a>).</p>
+  <figure class="fig" id="fig-6-2">
+    <div class="controls" id="ctl-6-2"></div>
+    <div class="chart" id="chart-6-2"></div>
+    <figcaption><b>Figure 6.2</b> Trade-sign autocorrelation generated by order splitting. Simulated: 200,000 trades. At each trade one of 10 concurrently active metaorders is chosen at random and emits its sign. A finished metaorder is replaced by a new one with a random sign and a Pareto length, \(\Prob(N\ge n)=n^{-\alpha}\). The fitted slope over lags 10–1,000 should be close to the theoretical \(-(\alpha-1)\). Heavy tails (\(\alpha\) near 1) make the estimate noisy, as in real data.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    var N = 200000, M = 10;
+    var lagSet = {}, lags = [];
+    MS.logspace(1, 2000, 42).forEach(function (l) { var k = Math.round(l); if (!lagSet[k]) { lagSet[k] = 1; lags.push(k); } });
+    MS.interactive('#chart-6-2', '#ctl-6-2', [
+      { key: 'alpha', label: 'Metaorder size tail exponent α', min: 1.2, max: 1.9, step: 0.05, value: 1.5, fmt: function (v) { return v.toFixed(2); } }
+    ], function (v) {
+      var r = MS.rng(5), rem = new Array(M), sg = new Array(M), eps = new Int8Array(N), i, t;
+      var fresh = function (j) { rem[j] = Math.min(1e6, Math.floor(Math.pow(1 - r(), -1 / v.alpha))); sg[j] = r() < 0.5 ? 1 : -1; };
+      for (i = 0; i < M; i++) fresh(i);
+      var sum = 0;
+      for (t = 0; t < N; t++) {
+        var j = r.int(M);
+        eps[t] = sg[j]; sum += sg[j];
+        if (--rem[j] <= 0) fresh(j);
+      }
+      var mu = sum / N, acf = [], fx = [], fy = [];
+      lags.forEach(function (l) {
+        var s = 0;
+        for (t = 0; t + l < N; t++) s += eps[t] * eps[t + l];
+        var c = s / (N - l) - mu * mu;
+        acf.push([l, c]);
+        if (l >= 10 && l <= 1000 && c > 0) { fx.push(Math.log(l)); fy.push(Math.log(c)); }
+      });
+      var series = [{ name: 'Sample autocorrelation C(ℓ)', type: 'scatter', data: acf.filter(function (p) { return p[1] > 0; }), color: 1, r: 4 }];
+      var ro = [{ label: 'Theory γ = α − 1', value: (v.alpha - 1).toFixed(2) }];
+      if (fx.length >= 4) {
+        var fit = MS.linreg(fx, fy), at10 = Math.exp(fit.intercept + fit.slope * Math.log(10));
+        var grid = MS.logspace(1, 2000, 30);
+        series.push({ name: 'Fitted power law', data: grid.map(function (l) { return [l, Math.exp(fit.intercept) * Math.pow(l, fit.slope)]; }), color: 2 });
+        series.push({ name: 'Theory slope −(α − 1)', data: grid.map(function (l) { return [l, at10 * Math.pow(l / 10, -(v.alpha - 1))]; }), color: 'ink', dash: true });
+        ro.unshift({ label: 'Fitted γ', value: (-fit.slope).toFixed(2) });
+      }
+      return {
+        height: 320,
+        x: { type: 'log', label: 'Lag ℓ (trades, log scale)' },
+        y: { type: 'log', label: 'Sign autocorrelation (log scale)', domain: [1e-3, 1] },
+        series: series,
+        readout: ro
+      };
+    });
+  });
+  </script>
+  <p>The response function, the average price move \(\ell\) trades after a buy, is the quantity most often plotted from data. In the propagator model it mixes \(G\) and \(C\). Taking the expectation of \(\varepsilon_t(m_{t+\ell}-m_t)\) under (6.1) gives</p>
+  \[ R(\ell)\;=\;\sum_{0\le n&lt;\ell}G(\ell-n)\,C(n)\;+\;\sum_{n&gt;0}\big[G(\ell+n)-G(n)\big]\,C(n),\qquad C(0)=1. \]
+  <p>\(R(\ell)\) typically rises and saturates even though \(G\) decays. The continuation of the sign run keeps pushing the price after the first trade. Reading \(R\) as if it were \(G\) badly overstates how persistent a single trade's impact is.</p>
+
+  <h3 id="ch06-estimation">Estimating the propagator</h3>
+  <p>Differencing (6.1) turns the model into a distributed-lag regression of one-trade price changes on current and past signs:</p>
+  \[ r_t\;=\;m_{t+1}-m_t\;=\;\sum_{k\ge0}g(k)\,\varepsilon_{t-k}\;+\;\xi_t,\qquad g(k)=G(k+1)-G(k),\quad G(0)=0. \]
+  <p>So \(g(0)=G(1)\) is the immediate impact and the remaining \(g(k)\), mostly negative, describe the decay. Truncate at \(K\) lags (a few hundred to a few thousand trades) and estimate by OLS. Multiplying by \(\varepsilon_{t-j}\) and taking expectations gives the normal equations in a convenient form:</p>
+  \[ S(j)\;=\;\E[r_t\,\varepsilon_{t-j}]\;=\;\sum_{k=0}^{K-1}g(k)\,C(|k-j|),\qquad j=0,\dots,K-1. \]
+  <p>The matrix \(C(|k-j|)\) is Toeplitz, so the system solves in \(O(K^2)\) without building a design matrix with millions of rows. Then \(G(\ell)=\sum_{k&lt;\ell}g(k)\).</p>
+  <pre data-label="Python"><code class="language-python">import numpy as np
+from scipy.linalg import solve_toeplitz
+
+def _xcorr(a: np.ndarray, b: np.ndarray, max_lag: int) -> np.ndarray:
+    """E[a_t * b_{t-j}] for j = 0..max_lag-1 via FFT (a, b same length)."""
+    n = len(a)
+    size = 1 << (2 * n - 1).bit_length()
+    fa, fb = np.fft.rfft(a, size), np.fft.rfft(b, size)
+    full = np.fft.irfft(fa * np.conj(fb), size)[:max_lag]
+    return full / (n - np.arange(max_lag))
+
+def estimate_propagator(eps: np.ndarray, mid: np.ndarray, max_lag: int = 1000) -> np.ndarray:
+    """Event-time propagator for m_t = m_0 + sum_{s<t} G(t-s) eps_s + noise.
+
+    eps: trade signs (+1/-1), one per trade, from the aggressor flag of the feed.
+    mid: mid-price immediately BEFORE each trade (same length as eps).
+    Returns G(1..max_lag) in price units (divide by a reference mid for bps).
+    """
+    r = np.diff(mid)                         # r_t = m_{t+1} - m_t
+    e = eps[:-1].astype(float)
+    e = e - e.mean()                         # remove a net buy/sell imbalance
+    C = _xcorr(e, e, max_lag) / e.var()      # sign autocorrelation, C(0) = 1
+    S = _xcorr(r, e, max_lag) / e.var()      # S(j) = E[r_t eps_{t-j}] / var(eps)
+    g = solve_toeplitz(C, S)                 # sum_k g(k) C(|k-j|) = S(j)
+    return np.cumsum(g)                      # G(l) = sum_{k<l} g(k)
+
+# Fit per symbol and per day, then average G across days. Single-day estimates of
+# the far tail are dominated by noise; a parametric fit G(l) ~ G1 * l**(-beta) on
+# the averaged curve is usually what goes into production.</code></pre>
+  <p>Two extensions are worth knowing. <a class="cite" href="#ref-eisler2012">Eisler, Bouchaud &amp; Kockelkoren 2012</a> give every order-book event type its own propagator: market orders, limit orders and cancellations at the touch. This captures the fact that cancelling a large bid moves the price much like selling. <a class="cite" href="#ref-taranto2018">Taranto et al. 2018</a> compare the transient impact model above with history-dependent variants in which the impact of a trade depends on whether it was predictable. A buy that continues a long run of buys carries less information than a surprising one. For execution engineers, the second idea has a direct reading. Child orders that are easy to predict from your recent prints have less impact per trade, but they inform others that a metaorder is active.</p>
+
+  <h3 id="ch06-ow">Obizhaeva–Wang: optimal trading in a resilient book</h3>
+  <p><a class="cite" href="#ref-obizhaeva2013">Obizhaeva &amp; Wang 2013</a> give the cleanest model in which transient impact changes the optimal schedule. The order book beyond the best ask has constant depth \(q\) (shares per unit of price), so buying \(x\) shares at once moves the ask by \(x/q\). The displacement \(D_t\) of the ask from its unaffected level then decays exponentially at the <em>resilience</em> rate \(\rho\) as new limit orders arrive. Between trades, \(\dot D_t=-\rho D_t\). A permanent component of impact can be added, but if it is linear it costs every strategy the same amount and does not affect the optimum. For a risk-neutral trader buying \(X\) shares over \([0,T]\), the optimal strategy is</p>
+  <div class="keyeq">
+    <p class="callout-title">Key result</p>
+    \[ x_0 \;=\; x_T \;=\; \frac{X}{\rho T+2}\quad\text{(blocks at the start and the end)},\qquad v_t \;=\; \frac{\rho X}{\rho T+2}\quad\text{for } 0&lt;t&lt;T. \tag{6.2} \]
+  </div>
+  <p>The structure is intuitive. The first block consumes the standing depth up to displacement \(D=x_0/q\). From then on the trader buys exactly what the book replenishes, \(v=\rho\,q\,D=\rho x_0\), so the displacement stays constant. The final block trades at whatever cost, because there is no future left in which the displacement would matter. The total excess cost has a closed form, built from the three pieces:</p>
+  \[ C_{\text{OW}} \;=\; \underbrace{\frac{x_0^2}{2q}}_{\text{first block}} \;+\; \underbrace{\rho x_0\cdot\frac{x_0}{q}\cdot T}_{\text{continuous}} \;+\; \underbrace{x_0\Big(\frac{x_0}{q}+\frac{x_0}{2q}\Big)}_{\text{final block}} \;=\; \frac{x_0^2(\rho T+2)}{q} \;=\; \frac{X^2}{q\,(\rho T+2)}. \]
+  <p>Compare it with a single block, which walks the whole book and costs \(X^2/(2q)\), and with constant-rate TWAP, whose displacement builds up as \(D_t=\frac{X}{q\rho T}(1-e^{-\rho t})\):</p>
+  \[ C_{\text{TWAP}} \;=\; \frac{X^2}{q\,\rho T^2}\Big[T-\frac{1-e^{-\rho T}}{\rho}\Big]. \]
+  <p>When the book is not resilient over the horizon (\(\rho T\to0\)), every strategy costs about \(X^2/(2q)\) and timing is irrelevant. When it is very resilient (\(\rho T\gg1\)), the blocks shrink to nothing, OW converges to TWAP, and cost falls like \(1/(\rho T)\). The interesting regime is in between, where optimal blocks are a material share of the order. This is one structural argument for schedules that front-load and then finish in the closing auction (<a href="#ch08">Chapter 8</a>).</p>
+  <figure class="fig" id="fig-6-3">
+    <div class="controls" id="ctl-6-3"></div>
+    <div class="chart" id="chart-6-3a"></div>
+    <div class="chart" id="chart-6-3b"></div>
+    <figcaption><b>Figure 6.3</b> Obizhaeva–Wang optimal schedule against TWAP and a single block. Model: block-shaped book with depth \(q\) and exponential resilience \(\rho\), risk-neutral buyer of \(X\) over \([0,T]\). Top: cumulative fraction executed. Bottom: ask displacement in units of \(X/q\), including the decay after \(T\). Costs are reported relative to the single-block cost \(X^2/(2q)\): OW \(=2/(\rho T+2)\), TWAP \(=\tfrac{2}{\rho T}\big[1-\tfrac{1-e^{-\rho T}}{\rho T}\big]\).</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    var cum = null, disp = null;
+    MS.controls('#ctl-6-3', [
+      { key: 'k', label: 'Resilience × horizon (ρT)', min: 0.1, max: 50, value: 5, log: true, fmt: function (v) { return v.toPrecision(2); } }
+    ], function (v) {
+      var k = v.k, b = 1 / (k + 2);
+      var ts = MS.linspace(0, 1, 101), post = MS.linspace(1, 1.5, 51);
+      var owCum = [[0, 0]].concat(ts.map(function (s) { return [s, b + k * b * s]; })).concat([[1, 1]]);
+      var owD = [[0, 0]].concat(ts.map(function (s) { return [s, b]; })).concat(post.map(function (s) { return [s, 2 * b * Math.exp(-k * (s - 1))]; }));
+      var twD1 = (1 / k) * (1 - Math.exp(-k));
+      var twD = ts.map(function (s) { return [s, (1 / k) * (1 - Math.exp(-k * s))]; }).concat(post.slice(1).map(function (s) { return [s, twD1 * Math.exp(-k * (s - 1))]; }));
+      var blD = [[0, 0]].concat(ts.concat(post.slice(1)).map(function (s) { return [s, Math.exp(-k * s)]; }));
+      var costOW = 2 / (k + 2), costTW = (2 / k) * (1 - (1 - Math.exp(-k)) / k);
+      var specA = {
+        height: 230,
+        x: { label: 't / T', domain: [0, 1.5] },
+        y: { label: 'Fraction of X executed', domain: [0, 1] },
+        series: [
+          { name: 'Obizhaeva–Wang optimal', data: owCum, color: 1 },
+          { name: 'TWAP', data: [[0, 0], [1, 1], [1.5, 1]], color: 'muted', dash: true },
+          { name: 'Single block at t = 0', data: [[0, 0], [0, 1], [1.5, 1]], color: 3 }
+        ],
+        readout: [
+          { label: 'Block at each end', value: (100 * b).toFixed(1) + '% of X' },
+          { label: 'Cost vs single block: OW', value: costOW.toFixed(3) },
+          { label: 'TWAP', value: costTW.toFixed(3) }
+        ]
+      };
+      var specB = {
+        height: 210,
+        legend: false,
+        x: { label: 't / T', domain: [0, 1.5] },
+        y: { label: 'Ask displacement (units of X/q)', domain: [0, 1] },
+        series: [
+          { name: 'Obizhaeva–Wang optimal', data: owD, color: 1 },
+          { name: 'TWAP', data: twD, color: 'muted', dash: true },
+          { name: 'Single block at t = 0', data: blD, color: 3 }
+        ],
+        annotations: [{ type: 'vline', x: 1, label: 'end of horizon' }]
+      };
+      if (!cum) { cum = MS.chart('#chart-6-3a', specA); disp = MS.chart('#chart-6-3b', specB); }
+      else { cum.update(specA); disp.update(specB); }
+    });
+  });
+  </script>
+  <p>Two caveats keep the model honest. Exponential resilience is an assumption. With power-law decay the optimal schedule stays U-shaped, with heavier trading near both ends, but its middle section is no longer flat (<a class="cite" href="#ref-gatheral2012">Gatheral, Schied &amp; Slynko 2012</a>). The model is also risk-neutral. Adding risk aversion moves trading earlier, as in Almgren–Chriss (<a href="#ch07">Chapter 7</a>; see <a class="cite" href="#ref-schied2009">Schied &amp; Schöneborn 2009</a> for the interaction of risk aversion and transient impact). In practice the "blocks" are executed as short bursts of aggressive child orders, sized against the resiliency half-life measured in <a href="#ch04">Chapter 4</a>.</p>
+
+  <h3 id="ch06-arbitrage">No-dynamic-arbitrage constraints</h3>
+  <p>An impact model is a pricing model for your own trades, and like any pricing model it can contain arbitrage. If a round trip that buys and then sells has negative expected cost, an optimizer will find it and recommend trading for its own sake. Three results constrain which models are admissible.</p>
+  <ul>
+    <li><strong>Permanent impact must be linear.</strong> <a class="cite" href="#ref-huberman2004">Huberman &amp; Stanzl 2004</a> show that if permanent impact depends nonlinearly on trade size, a trader can buy in a pattern that raises the price more than selling the same quantity lowers it, and so extract profit from round trips (quasi-arbitrage). Concavity belongs in the transient part of impact.</li>
+    <li><strong>Decay and shape must be compatible.</strong> <a class="cite" href="#ref-gatheral2010">Gatheral 2010</a> studies prices of the form \(S_t=S_0+\int_0^t f(v_s)\,G(t-s)\,ds+\text{noise}\). With exponential decay, only a linear impact function \(f\) is free of price manipulation. With power-law decay \(G(\tau)\sim\tau^{-\gamma}\) and \(f(v)\sim v^{\delta}\), absence of manipulation requires \(\gamma+\delta\ge1\).</li>
+    <li><strong>Convex kernels behave.</strong> For linear transient impact, optimal strategies solve a Fredholm integral equation, and when the decay kernel is convex and decreasing the optimal strategy never switches sign (<a class="cite" href="#ref-gatheral2012">Gatheral, Schied &amp; Slynko 2012</a>). Optimal executions in limit order books of general shape are characterized in <a class="cite" href="#ref-alfonsi2010">Alfonsi, Fruth &amp; Schied 2010</a>.</li>
+  </ul>
+  <p>The second condition connects directly to the square-root law. For a constant-rate execution of \(Q\) over \(T\) at rate \(v=Q/T\), the impact at the end is</p>
+  \[ I(T)\;=\;\int_0^T v^{\delta}\,(T-s)^{-\gamma}\,ds\;=\;\frac{v^{\delta}\,T^{1-\gamma}}{1-\gamma}\;=\;\frac{Q^{\delta}\,T^{\,1-\gamma-\delta}}{1-\gamma}. \]
+  <p>On the boundary \(\gamma+\delta=1\), duration drops out and peak impact depends on size alone. With \(\delta=\gamma=\tfrac12\) it is exactly the square-root law. The empirical facts of <a href="#ch05">Chapter 5</a> and the propagator picture of this chapter fit together on the edge of the no-arbitrage region.</p>
+  <div class="callout pitfall">
+    <p class="callout-title">Pitfall</p>
+    <p>Feeding an estimated kernel straight into an optimizer. Empirical propagators are noisy at long lags, and a non-monotone or non-convex bump in the tail is enough for the optimizer to propose selling part of a buy order mid-way and buying it back later. Before a kernel goes into production, fit a smooth parametric form (a power law with a short-lag cutoff, or a sum of a few exponentials with positive weights), check that it is nonnegative, decreasing and convex, and check that the optimal schedules it produces are buy-only for buys.</p>
+  </div>
+
+  <h3 id="ch06-cross">Cross-impact</h3>
+  <p>Trading one instrument moves correlated instruments. Buying an index future lifts the ETF and the constituents. Buying a bank stock lifts the other banks. <a class="cite" href="#ref-benzaquen2017">Benzaquen et al. 2017</a> estimate a cross-impact matrix from the order-flow imbalances of many stocks and find that it is substantial and largely aligned with the correlation structure of returns. <a class="cite" href="#ref-cont2023">Cont, Cucuringu &amp; Zhang 2023</a> study the same question with order-flow imbalance. Two practical consequences follow:</p>
+  <ul>
+    <li><strong>Baskets net out.</strong> Executing a basket of buys and sells in correlated names costs less than the sum of single-name costs, because the cross-impacts partly cancel. A portfolio scheduler should trade the buy and sell sides together and keep them balanced in factor exposure.</li>
+    <li><strong>Hedges leak.</strong> Hedging an options or futures position in a correlated instrument at the same time as the main execution adds impact in the direction of the main trade. Measured single-name impact understates the cost of the combined program.</li>
+  </ul>
+
+  <h3 id="ch06-practice">Using transient impact in execution</h3>
+  <div class="callout eng">
+    <p class="callout-title">Engineering note</p>
+    <ul>
+      <li><strong>Keep an impact state.</strong> Maintain, per symbol, the model's current residual impact from your own fills, \(\hat I_t=\sum_{s&lt;t}G(t-s)\,q_s\), updated on every fill and decayed on a timer. Tactics can use it to avoid chasing their own footprint. If the mid has risen 6 bps and the model says 5 of them are your residual impact, a limit-price policy referenced to the current mid is paying for your own trades.</li>
+      <li><strong>Multi-day orders.</strong> About two thirds of a day's peak impact is still in the next morning's open. Measure day 2 against the original decision price rather than its own arrival, or the parent's true cost is understated. Schedule the whole parent with a model that carries residual impact across the overnight gap.</li>
+      <li><strong>Event time vs clock time.</strong> The propagator is estimated in trade time, while the scheduler runs in clock time. Convert with the expected trade rate for the time of day, and re-estimate separately for the open, midday and close, where trade rates differ several-fold.</li>
+      <li><strong>Whose trades.</strong> Estimate kernels on market-wide trades, where the sample is large. Validate them on your own metaorders, where the sample is small but relevant. If the two disagree, your flow is either more informed or more predictable than the average, and both are worth knowing.</li>
+    </ul>
+  </div>
+
+  <div class="takeaways">
+    <h4>Takeaways</h4>
+    <ul>
+      <li>Impact rises during a metaorder, relaxes to roughly two thirds of its peak afterwards, and keeps decaying slowly. Fair pricing explains the two thirds.</li>
+      <li>Trade signs have long memory, \(C(\ell)\sim\ell^{-\gamma}\), because metaorders are split. Prices stay diffusive only because the propagator decays as \(\ell^{-(1-\gamma)/2}\).</li>
+      <li>The propagator is a distributed-lag regression of returns on signs, and it solves as a Toeplitz system in \(O(K^2)\).</li>
+      <li>In a resilient book (Obizhaeva–Wang), optimal execution trades blocks of \(X/(\rho T+2)\) at both ends and replenishment-rate flow in between.</li>
+      <li>Impact models must respect no-arbitrage: linear permanent impact, \(\gamma+\delta\ge1\) for power-law decay, and convex decreasing kernels. On the boundary, the square-root law and duration independence come out naturally.</li>
+    </ul>
+  </div>
+</section>

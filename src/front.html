@@ -1,0 +1,214 @@
+<header class="cover" id="cover">
+  <p class="eyebrow">A field guide for execution engineers</p>
+  <h1>Execution Microstructure Handbook</h1>
+  <p class="cover-dek">The research, metrics and optimization methods behind low-slippage execution algorithms in equities, futures and options. Each chapter pairs the math and the models with the engineering it takes to run them in production.</p>
+  <div class="cover-meta">
+    <span><b>15</b> chapters</span>
+    <span>interactive figures</span>
+    <span>math, Python sketches, engineering notes</span>
+  </div>
+  <div class="ladder" id="cover-ladder" aria-hidden="true"></div>
+</header>
+<script>
+MS.onReady(function () {
+  /* Decorative order-book ladder: simulated depth on each side of the mid. */
+  var el = document.getElementById('cover-ladder');
+  var rng = MS.rng(7), W = 1000, H = 132, mid = 500, n = 28, step = 17, bw = 12, base = 104;
+  var o = ['<svg viewBox="0 0 ' + W + ' ' + H + '" role="presentation">'];
+  function depth(j) { return 10 + 78 * Math.pow(j + 1, 0.85) * Math.exp(-j / 8.5) / 2.6 * (0.7 + 0.6 * rng()); }
+  for (var j = 0; j < n; j++) {
+    var hb = Math.min(92, depth(j)), ha = Math.min(92, depth(j));
+    var xb = mid - 8 - bw - j * step, xa = mid + 8 + j * step;
+    o.push('<rect x="' + xb + '" y="' + (base - hb) + '" width="' + bw + '" height="' + hb + '" rx="2" class="dg-fill-s1" opacity="' + (1 - j * 0.022).toFixed(2) + '"/>');
+    o.push('<rect x="' + xa + '" y="' + (base - ha) + '" width="' + bw + '" height="' + ha + '" rx="2" class="dg-fill-s2" opacity="' + (1 - j * 0.022).toFixed(2) + '"/>');
+  }
+  var fsz = ' style="font-size:14px"';
+  o.push('<line x1="' + mid + '" x2="' + mid + '" y1="22" y2="' + (base + 4) + '" class="dg-line-muted" stroke-dasharray="3 3"/>');
+  o.push('<line x1="20" x2="980" y1="' + (base + 0.5) + '" y2="' + (base + 0.5) + '" class="dg-line-muted"/>');
+  o.push('<text x="' + mid + '" y="14" text-anchor="middle" class="dg-mono"' + fsz + '>mid 100.000</text>');
+  o.push('<text x="' + (mid - 10) + '" y="' + (base + 22) + '" text-anchor="end" class="dg-mono"' + fsz + '>bid 99.995</text>');
+  o.push('<text x="' + (mid + 10) + '" y="' + (base + 22) + '" text-anchor="start" class="dg-mono"' + fsz + '>100.005 ask</text>');
+  o.push('<text x="22" y="' + (base + 22) + '" class="dg-mono dg-muted"' + fsz + '>99.86</text>');
+  o.push('<text x="978" y="' + (base + 22) + '" text-anchor="end" class="dg-mono dg-muted"' + fsz + '>100.14</text>');
+  o.push('</svg>');
+  el.innerHTML = o.join('');
+});
+</script>
+
+<!--TOC-MOBILE-->
+
+<section class="chapter" id="ch00" data-num="00" data-short="Orientation">
+  <header class="ch-head">
+    <p class="eyebrow"><span class="ch-num">Chapter 00</span><span>Orientation</span></p>
+    <h2>Slippage, and the machinery that fights it</h2>
+    <p class="lede">An execution algorithm exists to turn someone else's decision into a position at the lowest total cost. That cost hides in a dozen places: the spread, the footprint you leave in the book, the price drift while you wait, the fills you get only when you would rather not, and the shares you never buy. Microstructure research is the toolkit for finding each of these costs, measuring it and shrinking it. This chapter sets out the problem, the vocabulary and the plan.</p>
+  </header>
+
+  <h3 id="ch00-what">What we mean by slippage</h3>
+  <p>A portfolio manager decides to buy at 10:02 when the stock trades at $50.00. That decision price defines a <em>paper portfolio</em>, the position you would hold if trading were free and instant. Slippage is the gap between the paper portfolio and the real one. <a class="cite" href="#ref-perold1988">Perold 1988</a> called this gap the <em>implementation shortfall</em>, and it remains the cleanest definition because it charges every source of cost, including the cost of not trading.</p>
+  <p>A worked example makes the bookkeeping concrete. The order is to buy 500,000 shares. By the close the algorithm has bought 400,000 at an average of $50.11, and the stock closes at $50.40. Commissions are $0.002 per share.</p>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Component</th><th>Computation</th><th class="num">Cost (bps of intended notional)</th></tr></thead>
+      <tbody>
+        <tr><td>Execution cost on filled shares</td><td>(50.11 − 50.00) / 50.00 × 80% filled</td><td class="num">17.6</td></tr>
+        <tr><td>Opportunity cost on unfilled shares</td><td>(50.40 − 50.00) / 50.00 × 20% unfilled</td><td class="num">16.0</td></tr>
+        <tr><td>Explicit fees</td><td>0.002 / 50.00 × 80%</td><td class="num">0.3</td></tr>
+        <tr><td><b>Implementation shortfall</b></td><td></td><td class="num"><b>33.9</b></td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>Almost half of the shortfall comes from shares that never traded. An algorithm that looks only at the price of its fills reports 22 bps against the decision price and never sees the further 16 bps it lost by being too timid. This tension between <em>impact</em> (trading fast is expensive) and <em>risk</em> (trading slowly exposes you to drift and leaves orders unfilled) runs through the whole handbook.</p>
+  <p>Throughout, slippage is quoted in <strong>basis points of notional, positive = cost</strong>, for buys and sells alike. For a parent order with side \(d=+1\) (buy) or \(d=-1\) (sell), benchmark price \(p_0\) and average fill \(\bar p\):</p>
+  \[ \text{slippage}_{\text{bps}} \;=\; d\,\frac{\bar p - p_0}{p_0}\times 10^4 . \]
+
+  <h3 id="ch00-sources">Where slippage comes from</h3>
+  <p>Every chapter that follows targets one or more of these sources. The table doubles as a map of the handbook.</p>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Source</th><th>Mechanism</th><th>Typical lever</th><th>Chapters</th></tr></thead>
+      <tbody>
+        <tr><td>Spread</td><td>Crossing from mid to the far touch</td><td>Passive placement, midpoint venues, timing</td><td><a href="#ch02">2</a>, <a href="#ch04">4</a>, <a href="#ch10">10</a></td></tr>
+        <tr><td>Market impact</td><td>Your demand consumes liquidity and moves the price</td><td>Sizing, horizon, schedule shape</td><td><a href="#ch05">5</a>, <a href="#ch06">6</a>, <a href="#ch07">7</a></td></tr>
+        <tr><td>Timing risk</td><td>Price variance while the order is open</td><td>Urgency, risk aversion, hedging</td><td><a href="#ch07">7</a>, <a href="#ch08">8</a></td></tr>
+        <tr><td>Adverse selection</td><td>Passive orders fill when the price is about to move through them</td><td>Signals, queue management, venue choice</td><td><a href="#ch09">9</a>, <a href="#ch10">10</a>, <a href="#ch11">11</a></td></tr>
+        <tr><td>Opportunity cost</td><td>Unfilled quantity in a moving market</td><td>Completion logic, limit-price policy</td><td><a href="#ch01">1</a>, <a href="#ch10">10</a></td></tr>
+        <tr><td>Fees and leakage</td><td>Access fees, rebates, information leaking to other participants</td><td>Routing, venue analysis</td><td><a href="#ch11">11</a></td></tr>
+        <tr><td>Instrument specifics</td><td>Large ticks, rolls, vol-space spreads, hedging</td><td>Queue-aware tactics, fair-value benchmarks</td><td><a href="#ch12">12</a></td></tr>
+        <tr><td>Measurement error</td><td>Noisy, biased or look-ahead cost estimates</td><td>TCA methodology, experiments</td><td><a href="#ch13">13</a>, <a href="#ch14">14</a></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3 id="ch00-stack">The execution stack</h3>
+  <p>Production execution systems decompose the problem into layers that run at different time scales. The scheduler decides <em>how much</em> to trade over minutes to days. The tactic layer decides <em>how</em>: passive or aggressive, at what price, in what size, over seconds. The router decides <em>where</em>, over milliseconds. A measurement loop closes the system: fills and market data flow into transaction cost analysis (TCA) and research, which recalibrate the models upstream.</p>
+  <figure class="fig" id="fig-0-1">
+    <div class="diagram">
+      <svg viewBox="0 0 760 252" role="img" aria-label="Execution stack: parent order, scheduler, tactics, router and venues, with a measurement loop feeding models back to the scheduler and tactics.">
+        <rect class="dg-box" x="12" y="16" width="128" height="104" rx="6"/>
+        <text class="dg-text" x="24" y="40">Parent order</text>
+        <text class="dg-label" x="24" y="60">side, size, limit</text>
+        <text class="dg-label" x="24" y="76">urgency, benchmark</text>
+        <text class="dg-mono" x="24" y="106">Ch 1</text>
+
+        <rect class="dg-box-accent" x="164" y="16" width="128" height="104" rx="6"/>
+        <text class="dg-text" x="176" y="40">Scheduler</text>
+        <text class="dg-label" x="176" y="60">how much, when</text>
+        <text class="dg-label" x="176" y="76">minutes to days</text>
+        <text class="dg-mono" x="176" y="106">Ch 5–8</text>
+
+        <rect class="dg-box-accent" x="316" y="16" width="128" height="104" rx="6"/>
+        <text class="dg-text" x="328" y="40">Tactics</text>
+        <text class="dg-label" x="328" y="60">how: price, size, type</text>
+        <text class="dg-label" x="328" y="76">seconds</text>
+        <text class="dg-mono" x="328" y="106">Ch 9, 10</text>
+
+        <rect class="dg-box-accent" x="468" y="16" width="128" height="104" rx="6"/>
+        <text class="dg-text" x="480" y="40">Router</text>
+        <text class="dg-label" x="480" y="60">where: venues, fees</text>
+        <text class="dg-label" x="480" y="76">milliseconds</text>
+        <text class="dg-mono" x="480" y="106">Ch 11</text>
+
+        <rect class="dg-box" x="620" y="16" width="128" height="104" rx="6"/>
+        <text class="dg-text" x="632" y="40">Venues</text>
+        <text class="dg-label" x="632" y="60">matching, queues</text>
+        <text class="dg-label" x="632" y="76">auctions, dark pools</text>
+        <text class="dg-mono" x="632" y="106">Ch 2–4, 12</text>
+
+        <line class="dg-line" x1="142" y1="68" x2="160" y2="68" marker-end="url(#dg-arrow)"/>
+        <line class="dg-line" x1="294" y1="68" x2="312" y2="68" marker-end="url(#dg-arrow)"/>
+        <line class="dg-line" x1="446" y1="68" x2="464" y2="68" marker-end="url(#dg-arrow)"/>
+        <line class="dg-line" x1="598" y1="68" x2="616" y2="68" marker-end="url(#dg-arrow)"/>
+
+        <rect class="dg-box-warm" x="12" y="176" width="736" height="58" rx="6"/>
+        <text class="dg-text" x="380" y="200" text-anchor="middle">Measurement and research loop</text>
+        <text class="dg-label" x="380" y="220" text-anchor="middle">TCA, markouts, impact calibration, A/B tests, simulation · Ch 13–15</text>
+
+        <line class="dg-line" x1="684" y1="122" x2="684" y2="172" marker-end="url(#dg-arrow)"/>
+        <text class="dg-label" x="692" y="152">fills, quotes</text>
+        <line class="dg-line" x1="228" y1="174" x2="228" y2="124" marker-end="url(#dg-arrow)"/>
+        <line class="dg-line" x1="380" y1="174" x2="380" y2="124" marker-end="url(#dg-arrow)"/>
+        <text class="dg-label" x="236" y="152">models, parameters</text>
+      </svg>
+    </div>
+    <figcaption><b>Figure 0.1</b> The execution stack. Each layer has its own time scale, its own research questions and its own chapters. Slippage is created at every layer but measured only at the end, which is why the measurement loop (bottom) matters as much as any model.</figcaption>
+  </figure>
+
+  <h3 id="ch00-tradeoff">The fundamental trade-off</h3>
+  <p>Chapter 7 formalizes it, but the core tension fits in one picture. Trade a parent order of \(X\) shares over a horizon \(T\) (in days) at a constant rate. Faster trading means a higher participation rate and therefore more <em>temporary impact</em>. A widely used empirical form, from <a class="cite" href="#ref-almgren2005">Almgren et al. 2005</a>, gives the cost per share as a power of the trading rate relative to daily volume \(V\), scaled by daily volatility \(\sigma\):</p>
+  \[ \underbrace{\tfrac{s}{2}}_{\text{half-spread}} \;+\; \underbrace{\tfrac12\,\gamma\,\sigma\,\tfrac{X}{V}}_{\text{permanent (paid on average)}} \;+\; \underbrace{\eta\,\sigma\left(\frac{X}{V\,T}\right)^{3/5}}_{\text{temporary}} . \]
+  <p>Slower trading leaves the unexecuted remainder exposed to price moves. For a linear schedule the remaining inventory falls from \(X\) to 0, and the standard deviation of the shortfall in return units is</p>
+  \[ \operatorname{sd}(\IS) \;=\; \sigma \sqrt{\int_0^T \Big(1-\tfrac{t}{T}\Big)^2 dt} \;=\; \sigma\sqrt{T/3}. \]
+  <p>Expected cost falls with the horizon and risk rises with it. Any execution objective that weighs the two has an interior optimum. The figure uses the Almgren et al. coefficients (\(\eta \approx 0.142\); \(\gamma\approx 0.314\) scaled by a turnover term, which we fold into a constant) and a simple objective, expected cost plus a risk weight times one standard deviation.</p>
+  <figure class="fig" id="fig-0-2">
+    <div class="controls" id="ctl-0-2"></div>
+    <div class="chart" id="chart-0-2"></div>
+    <figcaption><b>Figure 0.2</b> Expected cost and timing risk against the execution horizon, for a constant-rate schedule. Model: half-spread 2 bps, permanent \(\tfrac12\cdot 1.18\,\sigma X/V\), temporary \(0.142\,\sigma (X/VT)^{0.6}\), risk \(\sigma\sqrt{T/3}\). Illustrative parameters, not a calibrated cost model. Move the risk weight to see the optimal horizon shorten as aversion to timing risk grows.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    MS.interactive('#chart-0-2', '#ctl-0-2', [
+      { key: 'part', label: 'Order size, % of ADV', min: 1, max: 30, step: 1, value: 10, fmt: function (v) { return v.toFixed(0) + '%'; } },
+      { key: 'sigma', label: 'Daily volatility', min: 0.8, max: 5, step: 0.1, value: 2, fmt: function (v) { return v.toFixed(1) + '%'; } },
+      { key: 'lam', label: 'Risk weight (cost per unit sd)', min: 0, max: 0.6, step: 0.01, value: 0.1, fmt: function (v) { return v.toFixed(2); } }
+    ], function (v) {
+      var sig = v.sigma / 100, xv = v.part / 100, halfSpread = 2;
+      var perm = 0.5 * 1.18 * sig * xv * 1e4;
+      var Ts = MS.logspace(0.01, 5, 160);
+      var cost = [], risk = [], obj = [], best = null;
+      Ts.forEach(function (T) {
+        var temp = 0.142 * sig * Math.pow(xv / T, 0.6) * 1e4;
+        var c = halfSpread + perm + temp, r = sig * Math.sqrt(T / 3) * 1e4, j = c + v.lam * r;
+        cost.push([T, c]); risk.push([T, r]); obj.push([T, j]);
+        if (!best || j < best[1]) best = [T, j, c, r];
+      });
+      var hours = best[0] * 6.5;
+      return {
+        height: 320,
+        x: { label: 'Execution horizon (trading days, log scale)', type: 'log', format: function (t) { return t < 1 ? String(+t.toPrecision(2)) : t.toFixed(0); } },
+        y: { label: 'bps', domain: [0, Math.ceil(Math.max(60, Math.min(400, best[1] * 2.4)) / 20) * 20] },
+        series: [
+          { name: 'Expected cost', data: cost, color: 1, label: 'end' },
+          { name: 'Timing risk (1 sd)', data: risk, color: 2, label: 'end' },
+          { name: 'Objective: cost + weight × sd', data: obj, color: 'ink', dash: true, label: 'end' }
+        ],
+        annotations: v.lam > 0 ? [{ type: 'point', x: best[0], y: best[1], label: 'optimum', color: 'ink' }] : [],
+        readout: [
+          { label: 'Optimal horizon', value: v.lam > 0 ? (best[0] < 1 ? hours.toFixed(1) + ' h' : best[0].toFixed(2) + ' d') : '∞ (risk-neutral)' },
+          { label: 'Expected cost there', value: best[2].toFixed(1) + ' bps' },
+          { label: 'Risk there', value: best[3].toFixed(0) + ' bps sd' }
+        ]
+      };
+    });
+  });
+  </script>
+  <p>Three lessons from this toy model hold up throughout the rest of the handbook:</p>
+  <ul>
+    <li><strong>Risk dominates for small orders.</strong> At 1% of ADV the temporary impact of even a fast execution is a few basis points, while a day of exposure carries more than 100 bps of standard deviation. Small orders should usually be worked quickly and cheaply, and the interesting questions are about spread capture and adverse selection (Chapters 9–11).</li>
+    <li><strong>Impact dominates for large orders.</strong> At 20–30% of ADV the cost curve is steep. Getting the shape and decay of impact right (Chapters 5–6) and planning the schedule (Chapters 7–8) is where the basis points are.</li>
+    <li><strong>The objective is a choice.</strong> The optimal horizon depends on the risk weight, so it depends on who bears the risk and on what benchmark they are judged. Chapter 1 shows how the benchmark silently picks the objective.</li>
+  </ul>
+
+  <h3 id="ch00-read">How to read this handbook</h3>
+  <p>Chapters build on each other, but each one stands alone with its own notation summary and references. Suggested paths:</p>
+  <ul>
+    <li><strong>Schedulers and cost models:</strong> <a href="#ch01">1</a> → <a href="#ch05">5</a> → <a href="#ch06">6</a> → <a href="#ch07">7</a> → <a href="#ch08">8</a> → <a href="#ch13">13</a>.</li>
+    <li><strong>Tactics, placement and routing:</strong> <a href="#ch02">2</a> → <a href="#ch04">4</a> → <a href="#ch09">9</a> → <a href="#ch10">10</a> → <a href="#ch11">11</a>.</li>
+    <li><strong>Futures and options desks:</strong> <a href="#ch02">2</a> → <a href="#ch10">10</a> → <a href="#ch12">12</a>.</li>
+    <li><strong>Research and TCA platforms:</strong> <a href="#ch01">1</a> → <a href="#ch04">4</a> → <a href="#ch13">13</a> → <a href="#ch14">14</a> → <a href="#ch15">15</a>.</li>
+  </ul>
+  <div class="callout key">
+    <p class="callout-title">Conventions</p>
+    <ul>
+      <li>Slippage and costs are in basis points of notional, <strong>positive = cost</strong>. Side \(d=+1\) for buys, \(-1\) for sells.</li>
+      <li>\(\sigma\) is daily return volatility and \(V\) is average daily volume, unless a chapter says otherwise. <a href="#appA">Appendix A</a> lists all notation.</li>
+      <li>In charts, blue marks buys and bids, and orange marks sells and asks.</li>
+      <li>Every figure is generated in your browser from a stated model with a fixed random seed. Figures are <strong>illustrative, not empirical</strong>: they show mechanisms, not calibrated magnitudes for any market.</li>
+      <li>Code is Python-flavoured sketch code that shows structure. It is not production code.</li>
+    </ul>
+  </div>
+  <div class="callout eng">
+    <p class="callout-title">Engineering note</p>
+    <p>Engineering notes like this one carry implementation advice: data sources, numerical pitfalls, latency, testing and what to log. Pitfall boxes flag the mistakes that quietly corrupt a slippage number or a model.</p>
+  </div>
+</section>

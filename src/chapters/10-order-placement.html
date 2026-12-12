@@ -1,0 +1,254 @@
+<section class="chapter" id="ch10" data-num="10" data-short="Order placement">
+  <header class="ch-head">
+    <p class="eyebrow"><span class="ch-num">Chapter 10</span><span>Tactics</span></p>
+    <h2>Order placement: limit vs market</h2>
+    <p class="lede">Every child order is a choice between paying the spread now and trying to earn it. A marketable order costs a known half-spread plus fees. A resting limit order can earn that half-spread, but it fills mostly when the market is about to move against it, and when it fails to fill you chase a price that has moved away. This chapter writes the trade-off as an explicit expected cost. It then builds the pieces needed to evaluate it: fill-probability models that respect censoring, the value of queue position, adverse selection and latency, the optimal posting depth, and the rules for cancelling and re-pricing.</p>
+  </header>
+
+  <h3 id="ch10-tradeoff">The decision in one equation</h3>
+  <p>Take a buyer who must buy a small child order within a short horizon \(\tau\). The mid at decision time is \(m_0\), the spread is \(s\), and costs are measured against \(m_0\), positive = cost. Ignore the child's own impact for now (it is small for one clip) and the fees, which we add back at the end.</p>
+  <p><strong>Market order.</strong> Cross now at the ask: \(C_M = s/2\).</p>
+  <p><strong>Limit order at the bid.</strong> Rest at \(b = m_0 - s/2\) until \(\tau\). With probability \(P_f\) the order fills at the bid, a cost of \(-s/2\). Otherwise, at \(\tau\) the trader crosses at the then-prevailing ask \(m_\tau + s/2\). So</p>
+  \[ \E[C_L] = P_f\Big(-\frac{s}{2}\Big) + (1-P_f)\Big(\frac{s}{2} + \E[m_\tau - m_0 \mid \text{no fill}]\Big). \]
+  <p>The conditional drift on the no-fill branch is the crux. Define the <em>adverse selection</em> of a fill as \(\mathcal A = -\E[m_\tau - m_0 \mid \text{fill}] \ge 0\): limit buys tend to fill when the price is falling. Let \(\mu\tau = \E[m_\tau - m_0]\) be the unconditional drift, which is zero for a martingale mid and nonzero when a signal predicts a move. Total expectation links the two branches:</p>
+  \[ \mu\tau = P_f\,\E[m_\tau - m_0 \mid \text{fill}] + (1-P_f)\,\E[m_\tau - m_0 \mid \text{no fill}] \;\Rightarrow\; (1-P_f)\,\E[m_\tau - m_0 \mid \text{no fill}] = \mu\tau + P_f\,\mathcal A . \]
+  <p>The price drifts away from unfilled orders by exactly as much as it drifted towards filled ones. Substituting:</p>
+  <div class="keyeq">
+    <p class="callout-title">Key equation</p>
+    \[ \E[C_L] = \frac{s}{2}\,(1 - 2P_f) + P_f\,\mathcal A + \mu\tau, \qquad \E[C_L] - C_M = P_f\,(\mathcal A - s) + \mu\tau . \tag{10.1} \]
+  </div>
+  <p>Three conclusions follow, and they organize the rest of the chapter.</p>
+  <ul>
+    <li><strong>Without a directional view, the limit order wins whenever \(\mathcal A < s\).</strong> When \(\mu\tau = 0\) the fill probability only scales the advantage. In markout terms (Appendix A), a passive buy at the bid has markout \(\tfrac{s}{2} - \mathcal A\) from its fill price. The condition \(\mathcal A < s\) is equivalent to an average fill-conditioned markout better than minus half a spread.</li>
+    <li><strong>A directional view can flip the decision.</strong> If the signal says the price will rise by \(\mu\tau\) over the horizon, the limit order is worth it only when \(P_f(s - \mathcal A) > \mu\tau\). This is where the signals of <a href="#ch09">Chapter 9</a> enter.</li>
+    <li><strong>\(P_f\), \(\mathcal A\) and \(\mu\tau\) are not independent.</strong> They all depend on the queue position and the state of the book. A strongly bid-heavy book means a low fill probability for a new bid and an upward drift, which hurts the buyer twice.</li>
+  </ul>
+  <p>Fees enter linearly. Add the take fee \(f\) to \(C_M\) and to the no-fill branch of \(C_L\), and subtract the make rebate \(r\) from the filled branch. With \(s/2\) of a few basis points, a few mils of fee per share can matter. That is why routing (<a href="#ch11">Chapter 11</a>) and placement are usually optimized together.</p>
+  <figure class="fig" id="fig-10-1">
+    <div class="controls" id="ctl-10-1"></div>
+    <div class="chart" id="chart-10-1"></div>
+    <figcaption><b>Figure 10.1</b> Expected cost of a buy child order, resting at the bid versus crossing now, as a function of queue imbalance. Illustrative model in ticks with spread \(s = 1\): \(P_f(I) = \tfrac12 - \tfrac{2}{\pi}\arctan I\) (the bid queue empties first, from the queue race of Figure 9.1), adverse selection \(\mathcal A\) and drift \(\mu\tau = \kappa I\) from the sliders, and cost from equation (10.1). The shaded region is where crossing is cheaper.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    MS.interactive('#chart-10-1', '#ctl-10-1', [
+      { key: 'as', label: 'Adverse selection given fill 𝒜 (ticks)', min: 0, max: 1.5, step: 0.05, value: 0.6, fmt: function (v) { return v.toFixed(2); } },
+      { key: 'kappa', label: 'Drift per unit imbalance κ (ticks)', min: 0, max: 1, step: 0.05, value: 0.3, fmt: function (v) { return v.toFixed(2); } }
+    ], function (v) {
+      var Is = MS.linspace(-0.95, 0.95, 191), lim = [], mkt = [], diff = [];
+      Is.forEach(function (I) {
+        var pf = 0.5 - 2 / Math.PI * Math.atan(I);
+        var cl = 0.5 * (1 - 2 * pf) + pf * v.as + v.kappa * I;
+        lim.push([I, cl]); mkt.push([I, 0.5]); diff.push(cl - 0.5);
+      });
+      var cross = null;
+      for (var i = 1; i < diff.length; i++) {
+        if (diff[i - 1] <= 0 && diff[i] > 0) { cross = Is[i - 1] + (Is[i] - Is[i - 1]) * (-diff[i - 1]) / (diff[i] - diff[i - 1]); break; }
+      }
+      var anns = [];
+      if (cross !== null) anns.push({ type: 'region', x0: cross, x1: 0.95, label: 'cross now' });
+      else if (diff[0] > 0) anns.push({ type: 'region', x0: -0.95, x1: 0.95, label: 'cross now everywhere' });
+      var c0 = lim[95][1];
+      return {
+        height: 300,
+        x: { label: 'Queue imbalance I (positive = bid-heavy)', domain: [-0.95, 0.95] },
+        y: { label: 'Expected cost vs mid at decision (ticks)' },
+        series: [
+          { name: 'Rest at the bid', data: lim, color: 1, label: 'end' },
+          { name: 'Cross now', data: mkt, color: 'ink', dash: true, label: 'end' }
+        ],
+        annotations: anns,
+        readout: [
+          { label: 'Break-even imbalance', value: cross !== null ? cross.toFixed(2) : (diff[0] > 0 ? 'cross always' : 'rest always') },
+          { label: 'Limit cost at I = 0', value: c0.toFixed(2) + ' ticks' },
+          { label: 'P(fill) at I = 0', value: '50%' }
+        ]
+      };
+    });
+  });
+  </script>
+
+  <h3 id="ch10-fill">Fill probability: queues, depletion and censoring</h3>
+  <p>In a price-time priority book, a new limit order joins the back of the queue at its price. It fills once everything ahead of it has gone, either traded against or cancelled, and then a further marketable order arrives. A minimal continuous-time model (in the spirit of <a class="cite" href="#ref-cont2010">Cont, Stoikov &amp; Talreja 2010</a>) tracks \(n\), the number of lots ahead of you:</p>
+  <ul>
+    <li>marketable sell orders hit the bid at rate \(\mu\) lots per second, each consuming one lot from the front;</li>
+    <li>each lot ahead of you is cancelled independently at rate \(\theta\), so cancellations ahead arrive at rate \(\theta n\);</li>
+    <li>the price moves away (the ask queue empties first and the bid follows it up) at rate \(\nu\), after which a fill is unlikely and you will re-price.</li>
+  </ul>
+  <p>Let \(u_n(t)\) be the probability of filling within \(t\) when \(n\) lots are ahead. Conditioning on the first event gives the backward equations</p>
+  \[ \dot u_0 = \mu\,(1 - u_0) - \nu\, u_0, \qquad \dot u_n = (\mu + \theta n)\,(u_{n-1} - u_n) - \nu\, u_n \quad (n \ge 1), \qquad u_n(0) = 0 . \]
+  <p>At the front of the queue the eventual fill probability is \(\mu/(\mu+\nu)\). Further back, every lot ahead is another race against the price moving away, and the probability falls off quickly. Cancellations ahead help a lot, which is why queues where most resting size is fleeting fill faster than their displayed size suggests.</p>
+  <figure class="fig" id="fig-10-2">
+    <div class="controls" id="ctl-10-2"></div>
+    <div class="chart" id="chart-10-2"></div>
+    <figcaption><b>Figure 10.2</b> Probability that a resting bid fills within \(t\) seconds, by the number of lots ahead of it in the queue. Model: the depletion chain above, integrated with explicit Euler steps of 0.02 s. Marketable sells hit the bid at rate \(\mu\), each lot ahead cancels at rate \(\theta\), and the price moves away at rate \(\nu\). Illustrative rates, not calibrated to any instrument.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    MS.interactive('#chart-10-2', '#ctl-10-2', [
+      { key: 'mu', label: 'Sells hitting the bid μ (lots/s)', min: 0.05, max: 2, step: 0.05, value: 0.4, fmt: function (v) { return v.toFixed(2); } },
+      { key: 'theta', label: 'Cancel rate per lot ahead θ (1/s)', min: 0, max: 0.1, step: 0.005, value: 0.02, fmt: function (v) { return v.toFixed(3); } },
+      { key: 'nu', label: 'Price moves away ν (1/s)', min: 0, max: 0.1, step: 0.005, value: 0.01, fmt: function (v) { return v.toFixed(3); } }
+    ], function (v) {
+      var N = 30, dt = 0.02, Tmax = 120, u = new Float64Array(N + 1), du = new Float64Array(N + 1);
+      var pos = [0, 5, 15, 30], out = pos.map(function () { return [[0, 0]]; }), at60 = null;
+      var every = Math.round(0.5 / dt), steps = Math.round(Tmax / dt);
+      for (var step = 1; step <= steps; step++) {
+        du[0] = v.mu * (1 - u[0]) - v.nu * u[0];
+        for (var n = 1; n <= N; n++) du[n] = (v.mu + v.theta * n) * (u[n - 1] - u[n]) - v.nu * u[n];
+        for (n = 0; n <= N; n++) u[n] += dt * du[n];
+        if (step % every === 0) pos.forEach(function (p, j) { out[j].push([step * dt, u[p]]); });
+        if (step === Math.round(60 / dt)) at60 = pos.map(function (p) { return u[p]; });
+      }
+      var pct = function (x) { return (x * 100).toFixed(0) + '%'; };
+      return {
+        height: 300,
+        x: { label: 'Time since joining the queue (s)', domain: [0, Tmax] },
+        y: { label: 'P(filled by t)', domain: [0, 1], format: function (x) { return (x * 100).toFixed(0) + '%'; } },
+        series: [
+          { name: 'Front of queue', data: out[0], color: 1, label: 'end', format: pct },
+          { name: '5 lots ahead', data: out[1], color: 2, label: 'end', format: pct },
+          { name: '15 lots ahead', data: out[2], color: 3, label: 'end', format: pct },
+          { name: '30 lots ahead', data: out[3], color: 4, label: 'end', format: pct }
+        ],
+        readout: [
+          { label: 'Front, within 60 s', value: pct(at60[0]) },
+          { label: '30 ahead, within 60 s', value: pct(at60[3]) },
+          { label: 'Front, eventually μ/(μ+ν)', value: pct(v.mu / (v.mu + v.nu)) }
+        ]
+      };
+    });
+  });
+  </script>
+  <p>Real fill models are estimated, not derived, and the estimation has a trap. Most passive child orders never fill: they are cancelled by the tactic, re-priced, or expire at the end of a slice. An order cancelled after 8 seconds tells you only that its time-to-fill exceeded 8 seconds. It is <em>right-censored</em>. Two naive statistics are both wrong:</p>
+  <ul>
+    <li><strong>The fraction of orders that filled</strong> depends on how patient your cancel logic was. Change the cancel timer and the "fill rate" changes, with no change in the market.</li>
+    <li><strong>The average time-to-fill among filled orders</strong> is biased downward. Slow fills are exactly the ones you cancelled before they happened.</li>
+  </ul>
+  <p>Survival analysis handles this properly. The Kaplan–Meier estimator of the survival function \(S(t) = \Prob(T_{\text{fill}} > t)\) uses, at each fill time \(t_j\), the number of orders still resting and observed, \(n_j\), and the number that filled, \(d_j\):</p>
+  \[ \hat S(t) = \prod_{t_j \le t}\Big(1 - \frac{d_j}{n_j}\Big), \qquad \hat P_f(t) = 1 - \hat S(t). \]
+  <p>To make fill probability depend on the state at placement, use a proportional-hazards model (<a class="cite" href="#ref-cox1972">Cox 1972</a>), \(h(t \mid x) = h_0(t)\,e^{\beta^\top x}\). Covariates \(x\) include queue ahead, imbalance, spread, recent volatility, time of day and the Hawkes intensity of <a href="#ch09">Chapter 9</a>. <a class="cite" href="#ref-lo2002">Lo, MacKinlay &amp; Zhang 2002</a> apply survival models to limit-order execution times. They find execution times very sensitive to the limit price and market conditions, and poorly approximated by first-passage-time models that treat the price as a Brownian motion hitting a barrier.</p>
+  <pre data-label="Python"><code class="language-python">import numpy as np
+import pandas as pd
+
+def kaplan_meier(orders: pd.DataFrame) -> pd.DataFrame:
+    """orders: one row per passive child order.
+       duration: seconds from venue ack to first fill, or to cancel/expiry if it never filled
+       filled:   True if it (partly) filled, False if censored (cancelled, re-priced, expired)
+    Returns the estimated P(fill by t) at each observed fill time."""
+    d = orders[["duration", "filled"]].sort_values("duration")
+    t = d["duration"].to_numpy()
+    ev = d["filled"].to_numpy(dtype=bool)
+    fill_times = np.unique(t[ev])
+    # at risk = still resting just before t_j; events = fills at exactly t_j
+    at_risk = len(t) - np.searchsorted(t, fill_times, side="left")
+    events = np.array([np.count_nonzero(ev & (t == tj)) for tj in fill_times])
+    surv = np.cumprod(1.0 - events / at_risk)
+    return pd.DataFrame({"t": fill_times, "p_fill": 1.0 - surv, "at_risk": at_risk})
+
+# Per queue-position bucket, e.g. lots ahead at placement:
+km = (orders.assign(bucket=pd.cut(orders["lots_ahead"], [0, 1, 5, 15, 1e9], right=False))
+            .groupby("bucket", observed=True)
+            .apply(kaplan_meier))
+# For covariates, lifelines.CoxPHFitter fits h0(t)·exp(b'x) on the same duration/event columns.</code></pre>
+  <div class="callout pitfall">
+    <p class="callout-title">Pitfall</p>
+    <p>Kaplan–Meier assumes censoring is <em>non-informative</em>: an order's cancellation is unrelated to how soon it would have filled. Execution tactics violate this by design. They cancel when a signal turns adverse, which is exactly when the order was about to fill toxically, or to be left behind. Condition the hazard on the same signals the cancel logic uses (Cox covariates), or estimate fill models from a small randomized sample of orders whose cancel timer is fixed in advance.</p>
+  </div>
+
+  <h3 id="ch10-queue">Queue position is an asset</h3>
+  <p>In large-tick instruments the spread sits at one tick almost all the time and the queues at the touch are long, often many times the typical trade size. Price is no longer the variable you compete on; queue position is. An order at the front of the queue fills on ordinary small trades, which carry little information. An order at the back fills only when the whole queue is consumed, and a fully consumed queue is usually followed by a tick in the same direction. The same limit price therefore has very different fill probability <em>and</em> very different adverse selection depending on where in the queue you stand.</p>
+  <p><a class="cite" href="#ref-moallemi2016">Moallemi &amp; Yuan 2016</a> model this explicitly and value queue position as the difference in expected outcomes between orders at different positions. In large-tick stocks the value of an early position can be a significant fraction of the half-spread. Practical consequences:</p>
+  <ul>
+    <li><strong>Do not cancel and replace casually.</strong> Re-pricing, and on most venues increasing size, sends you to the back. Reducing size typically keeps your place, but rules differ by venue, so check each venue's specification.</li>
+    <li><strong>Joining early has option value.</strong> A tactic that expects to want liquidity at a price over the next minutes can rest there before it needs to. Its queue position then matures, and it can cancel if conditions change. This is legitimate only when the order is genuinely intended to trade. Orders placed with no intent to execute are spoofing.</li>
+    <li><strong>Estimate your position continuously.</strong> On a market-by-order feed this is exact; on market-by-price it is an inference (see the engineering note below).</li>
+  </ul>
+  <p>Some futures and options books allocate fills pro rata to resting size instead of by time (<a href="#ch12">Chapter 12</a>). Queue position then matters less and order size matters more, and the incentives change: oversizing resting orders to win allocation is common, with the attendant risk of overfilling.</p>
+
+  <h3 id="ch10-adverse">Adverse selection, latency and sniping</h3>
+  <p>The adverse selection term \(\mathcal A\) in (10.1) is measured with fill-conditioned markouts (<a href="#ch04">Chapter 4</a>): the mid move after your passive fills, in your direction, at horizons from milliseconds to minutes. Passive fills almost always show negative mid-to-mid markouts. You were filled because someone wanted to trade against you, and some of those people know something.</p>
+  <p>Latency makes it worse. A resting order is a free option offered to the market. When new information arrives, such as a move in the index future, a correlated stock or the order book itself, the fastest participants trade against stale quotes before their owners can cancel. <a class="cite" href="#ref-budish2015">Budish, Cramton &amp; Shim 2015</a> show that in a continuous limit order book this "sniping" race is a structural feature: liquidity providers are picked off on public information simply because their cancel arrives second. <a class="cite" href="#ref-lehalle2017">Lehalle &amp; Mounjid 2017</a> model optimal limit-order placement with adverse selection and latency. A trader who can observe imbalance and react quickly can cancel before adverse fills, and the value of this protection falls as latency grows.</p>
+  <p>Practical defences for an execution algorithm, which is rarely the fastest participant:</p>
+  <ul>
+    <li><strong>Fair-value pegs.</strong> Compute a short-term fair value from lead instruments (the index future, sector ETF, micro-price) and cancel or re-price resting orders when the fair value crosses through them, instead of waiting for the book to move.</li>
+    <li><strong>Avoid resting through predictable events.</strong> Examples are scheduled data releases, the open and the close, and the moments after a large print in a correlated name.</li>
+    <li><strong>Use venue protections.</strong> Some venues offer order types or delay mechanisms intended to protect resting liquidity from latency arbitrage. Measure whether they actually improve your markouts before relying on them.</li>
+  </ul>
+
+  <h3 id="ch10-depth">How deep to post</h3>
+  <p>So far the limit order rested at the touch. Posting deeper earns more per fill and fills less often. <a class="cite" href="#ref-avellaneda2008">Avellaneda &amp; Stoikov 2008</a> model the arrival rate of fills for a quote at distance \(\delta\) from the mid as</p>
+  \[ \lambda(\delta) = A\, e^{-k\delta}, \]
+  <p>where \(A\) is the fill intensity at the mid and \(k\) measures how quickly it decays with depth. A risk-neutral trader who earns \(\delta\) per fill maximizes the capture rate \(\delta\,\lambda(\delta)\). Setting \(\tfrac{d}{d\delta}\big[\delta A e^{-k\delta}\big] = A e^{-k\delta}(1 - k\delta) = 0\) gives</p>
+  \[ \delta^\star = \frac{1}{k}. \]
+  <p>If each fill also carries adverse selection \(a\), so that the net capture is \((\delta - a)\lambda(\delta)\), the same calculation gives \(\delta^\star = a + 1/k\). You post deeper by exactly the adverse selection. With risk aversion \(\gamma\) and price variance \(\sigma^2\), the Avellaneda–Stoikov solution centres quotes on an inventory-adjusted reservation price and adds a depth term \(\tfrac{1}{\gamma}\ln(1 + \gamma/k)\), which tends to \(1/k\) as \(\gamma \to 0\).</p>
+  <p>For an execution algorithm the relevant version is liquidation: sell \(X\) shares by \(T\) using limit orders whose fill rate depends on depth. <a class="cite" href="#ref-gueant2012">Guéant, Lehalle &amp; Fernandez-Tapia 2012</a> solve this with exponential intensities and show that the optimal depth depends mainly on the remaining inventory. It is quickly nearly independent of time away from the deadline, and it falls as inventory grows, so the trader becomes more aggressive when more remains to be done. <a class="cite" href="#ref-bayraktar2014">Bayraktar &amp; Ludkovski 2014</a> study the same liquidation problem with controlled intensity. For large remaining inventory the optimal quote is pushed to, or through, the touch. That is where practical algorithms switch to marketable orders, and where the market-order component of the next model comes in.</p>
+  <figure class="fig" id="fig-10-3">
+    <div class="chart" id="chart-10-3"></div>
+    <figcaption><b>Figure 10.3</b> Expected capture per minute for a one-lot quote at depth \(\delta\) from the mid, with fill intensity \(A e^{-k\delta}\) and \(A = 3\) fills per minute at the mid. Illustrative parameters. The optimum sits at \(\delta^\star = 1/k\). Netting a 0.4-tick adverse selection from each fill shifts the optimum out by exactly 0.4 ticks.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    var A = 3, ds = MS.linspace(0, 4, 161);
+    function curve(k, a) { return ds.map(function (d) { return [d, (d - a) * A * Math.exp(-k * d)]; }); }
+    function peak(k, a) { var d = a + 1 / k; return [d, (d - a) * A * Math.exp(-k * d)]; }
+    var p1 = peak(0.7, 0), p2 = peak(1.4, 0), p3 = peak(1.4, 0.4);
+    MS.chart('#chart-10-3', {
+      height: 300,
+      x: { label: 'Quote depth δ from the mid (ticks)', domain: [0, 4] },
+      y: { label: 'Expected capture (ticks per minute)' },
+      series: [
+        { name: 'k = 0.7 per tick', data: curve(0.7, 0), color: 1 },
+        { name: 'k = 1.4 per tick', data: curve(1.4, 0), color: 3 },
+        { name: 'k = 1.4, net of 0.4-tick adverse selection', data: curve(1.4, 0.4), color: 3, dash: true }
+      ],
+      annotations: [
+        { type: 'point', x: p1[0], y: p1[1], label: 'δ* = 1/k = ' + p1[0].toFixed(2), color: 1 },
+        { type: 'point', x: p2[0], y: p2[1], label: 'δ* = ' + p2[0].toFixed(2), color: 3, dy: -10 },
+        { type: 'point', x: p3[0], y: p3[1], label: 'δ* = a + 1/k = ' + p3[0].toFixed(2), color: 3, dy: 16 }
+      ]
+    });
+  });
+  </script>
+  <p><strong>Splitting between limit and market orders.</strong> <a class="cite" href="#ref-cont2017">Cont &amp; Kukanov 2017</a> pose the single-venue version of the placement problem as a convex stochastic program. Choose a market-order size \(M\) and a limit-order size \(L\) to buy a target quantity within the horizon. The limit fill is \(\min\big(L, (\xi - Q)^+\big)\), where \(Q\) is the queue ahead and \(\xi\) is the random outflow from the queue. Under-fill and over-fill against the target carry penalties. For one venue the solution has a newsvendor structure. Size the limit order against a quantile of the outflow distribution, where the quantile is set by the trade-off between the limit order's cost advantage (half-spread plus rebate) and the penalty for missing the target. Send the remainder as a market order. <a href="#ch11">Chapter 11</a> extends this to many venues.</p>
+
+  <h3 id="ch10-cancel">Cancel, replace, peg and chase</h3>
+  <p>Most of a passive tactic's logic is about what to do after placement. The common mechanisms and their costs:</p>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Action</th><th>Effect on priority (typical)</th><th>When it pays</th><th>Hidden cost</th></tr></thead>
+      <tbody>
+        <tr><td>Reduce size</td><td>Usually keeps time priority</td><td>Parent nearly done; reduce exposure</td><td>Venue rules differ; verify per venue</td></tr>
+        <tr><td>Increase size</td><td>Usually loses priority (new order)</td><td>Rarely; post a second order instead</td><td>Back of queue for the whole order</td></tr>
+        <tr><td>Re-price (cancel/replace)</td><td>Loses priority</td><td>Price has moved away; signal flipped</td><td>Queue value forfeited; message traffic; signalling</td></tr>
+        <tr><td>Peg (primary, midpoint, fair value)</td><td>Each automatic re-price usually counts as new</td><td>Fast-moving names, midpoint venues</td><td>Can be picked off between re-prices</td></tr>
+        <tr><td>Chase (re-price on every bid move)</td><td>Always at the back</td><td>Urgent parents with little time left</td><td>Leaves a visible, predictable footprint</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>Good chase logic uses hysteresis and minimum resting times. Re-price only if the market has moved by more than a threshold and the order has rested for at least a minimum time, and cap the number of re-prices per minute. Message traffic has direct costs too. Venues throttle order entry, and some regulatory regimes and venues monitor or cap order-to-trade ratios. A tactic that cancels and replaces on every tick can hit those limits during exactly the volatile periods when it most needs to act.</p>
+  <div class="callout eng">
+    <p class="callout-title">Engineering note</p>
+    <ul>
+      <li><strong>Queue position from MBO.</strong> A market-by-order feed gives every resting order's id, so your position is exact. Count the displayed shares ahead of your order id at your price, and decrement on executions and cancels of those specific orders. Hidden and reserve size usually sits behind displayed size at the same price, but check venue rules.</li>
+      <li><strong>Queue position from MBP.</strong> A market-by-price feed shows only aggregate size per level, so a decrease is ambiguous: was it a cancel ahead of you or behind you? Trades consume from the front, so they always reduce the size ahead. For cancels, pick an explicit assumption and validate it against the fills you actually receive. Common choices are proportional (ahead shrinks by \(\Delta \cdot \text{ahead}/\text{total}\)), all-behind (optimistic) or all-ahead (pessimistic).</li>
+      <li><strong>Your position starts at the venue, not at your send.</strong> The queue you join is the one that exists when the venue receives your order. Anchor the estimate on the venue's ack timestamp, and replay the book events between your decision and the ack.</li>
+      <li><strong>Self-trade prevention.</strong> A parent's own aggressive child can cross the same parent's resting order, as can another algo or desk under the same firm. Enable venue self-trade prevention (cancel newest, oldest or both) with the right identifiers, and run an internal cross-check before sending. Wash trades are a compliance problem, not just a cost.</li>
+    </ul>
+  </div>
+  <div class="callout pitfall">
+    <p class="callout-title">Pitfall</p>
+    <p>Backtests that assume a limit order fills whenever the market trades at or through its price overstate passive fill rates, and especially the fills that matter, at the back of long queues. They also understate adverse selection, because touch-fills in replay are not conditioned on the queue being consumed. Use queue-aware replay with explicit cancel assumptions, and validate simulated fill curves against live Kaplan–Meier curves (<a href="#ch14">Chapter 14</a>).</p>
+  </div>
+
+  <div class="takeaways">
+    <h4>Takeaways</h4>
+    <ul>
+      <li>Resting versus crossing: \(\E[C_L] - C_M = P_f(\mathcal A - s) + \mu\tau\). Without a directional view, rest whenever fill-conditioned adverse selection is under a full spread.</li>
+      <li>Fill probability is a queue race. It falls steeply with lots ahead and rises with cancellations ahead. Estimate it with survival methods, because cancelled orders are censored.</li>
+      <li>In large-tick names queue position, not price, is the competitive variable. Re-pricing forfeits it, so cancel and replace with hysteresis.</li>
+      <li>Optimal posting depth under exponential fill intensity is \(1/k\), shifted out by the adverse selection per fill. For liquidation, depth falls as remaining inventory grows.</li>
+      <li>Latency turns resting orders into free options. Protect them with fair-value pegs and event awareness, and verify every protection with markouts.</li>
+    </ul>
+  </div>
+</section>

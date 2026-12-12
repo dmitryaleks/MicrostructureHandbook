@@ -1,0 +1,365 @@
+<section class="chapter" id="ch08" data-num="08" data-short="Schedules in practice">
+  <header class="ch-head">
+    <p class="eyebrow"><span class="ch-num">Chapter 08</span><span>Scheduling</span></p>
+    <h2>Schedules in practice: VWAP, TWAP, POV and the close</h2>
+    <p class="lede">Most institutional flow is not executed by a bespoke optimizer. It goes through a small family of benchmark-tracking schedules: VWAP, TWAP, percentage of volume, close and implementation shortfall. Each one is a contract with a benchmark, and each contract decides which risks the algorithm absorbs and which it hands back to the trader. This chapter takes the family apart: the intraday volume curve they all depend on, how to forecast it, what VWAP tracking error is made of, why POV chases its own tail, how to trade the closing auction, and how a production scheduler keeps all of this from leaking information.</p>
+  </header>
+
+  <h3 id="ch08-contracts">A schedule is a contract with a benchmark</h3>
+  <p><a href="#ch01">Chapter 1</a> showed that the benchmark silently defines the objective. The schedule is where that objective becomes concrete: it sets a target trajectory for cumulative executed quantity, and the tactic layer (<a href="#ch10">Chapter 10</a>) tries to follow it. The common schedules differ in what their trajectory tracks.</p>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Schedule</th><th>Target trajectory</th><th>Benchmark it tracks</th><th>Risk it accepts</th><th>Typical failure</th></tr></thead>
+      <tbody>
+        <tr><td>TWAP</td><td>Uniform in clock time</td><td>Time-weighted price, arrival</td><td>Over-participation in quiet periods</td><td>Heavy share of lunchtime volume; a regular rhythm that others can detect</td></tr>
+        <tr><td>VWAP</td><td>Forecast intraday volume curve</td><td>Interval VWAP</td><td>Price risk over the whole horizon</td><td>Curve misforecast on event days; hides impact by moving its own benchmark</td></tr>
+        <tr><td>POV</td><td>A fixed fraction \(\rho\) of realized volume</td><td>Participation-weighted price, interval VWAP</td><td>Uncertain completion time</td><td>Chasing volume spikes; falling behind when a limit binds</td></tr>
+        <tr><td>Close</td><td>Ramp into the auction, plus an auction order</td><td>Official closing price</td><td>Impact on the closing print itself</td><td>Auction imbalance moves the print against you</td></tr>
+        <tr><td>IS</td><td>Front-loaded Almgren–Chriss curve, in volume time</td><td>Arrival price</td><td>Front-loaded impact</td><td>Over-trading into a thin open</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>All five need the same input: a forecast of how market volume will be distributed through the trading session. TWAP ignores it by design, and pays for that by participating heavily when the market is quiet. The others either follow it (VWAP, IS) or measure it as it happens (POV).</p>
+
+  <h3 id="ch08-curve">The intraday volume curve</h3>
+  <p>Volume in equity markets is strongly seasonal within the day. In US stocks it is high after the open, falls to a trough around midday, and rises into the close, followed by a closing auction that alone carries a large share of the day. The resulting "U" (or "J", since the afternoon is often heavier than the morning) is stable enough across days to forecast. Its exact shape varies by stock, by market and by day type.</p>
+  <p>The standard estimator is simple and robust. Choose a bucket size \(\Delta\), five minutes for liquid names and fifteen to thirty for thin ones. For each day \(d\) and bucket \(b\) of continuous trading, compute the normalized share</p>
+  \[ u_{d,b} = \frac{V_{d,b}}{\sum_{b'} V_{d,b'}}, \]
+  <p>and estimate the profile as a robust central value over a lookback window of 20 to 60 days, renormalized to sum to one:</p>
+  \[ \hat u_b = \frac{\operatorname{median}_{d}\, u_{d,b}}{\sum_{b'}\operatorname{median}_d\, u_{d,b'}} . \]
+  <p>Normalizing each day before aggregating removes the day-to-day variation in total volume, which is forecast separately. The median, or a trimmed mean, stops a single block trade or news spike from contaminating a bucket for two months. The closing auction is estimated as its own bucket, never merged into the last continuous interval, because its share and its variability are different.</p>
+  <p>Some days do not follow the normal curve, and they are known in advance. An event calendar must flag them and either exclude them from the normal profile or give them their own:</p>
+  <ul>
+    <li><strong>Index rebalance and reconstitution days</strong> concentrate enormous volume in the closing auction.</li>
+    <li><strong>Option expiries</strong>, especially quarterly ones, shift volume toward the close and the open.</li>
+    <li><strong>Scheduled macro announcements</strong> such as FOMC decisions produce a volume surge right after the release.</li>
+    <li><strong>Half-days</strong> before holidays have a shorter session and an earlier close.</li>
+    <li><strong>Month-end and quarter-end</strong> often carry heavier closes.</li>
+    <li>For a single stock, <strong>its own earnings day</strong> is the most important event of all.</li>
+  </ul>
+  <figure class="fig" id="fig-8-1">
+    <div class="controls" id="ctl-8-1"></div>
+    <div class="chart" id="chart-8-1"></div>
+    <figcaption><b>Figure 8.1</b> Intraday volume profile in five-minute buckets as a percentage of daily volume: median across 60 simulated days and the 10–90% range. Simulated: a U-shaped base curve with an opening burst and a closing ramp; per-bucket log-normal noise (AR(1), φ = 0.6, sd 0.35) and a random day-level morning/afternoon tilt. Event days modify the base curve: an FOMC release at 14:00, a heavier close on index days, and a 13:00 close on half-days. The closing-auction share is shown in the readout rather than on the axis.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    /* Shared volume-curve helpers for Chapter 8 (namespaced on MS to avoid globals). */
+    MS.ch08 = {
+      shape: function (tm, L, type) {
+        var g = 0.85 + 2.6 * Math.exp(-tm / 16) + 1.5 * Math.exp(-(L - tm) / 26) + 0.35 * Math.pow((tm - L / 2) / (L / 2), 2);
+        if (type === 'fomc' && tm >= 270) g += 2.2 * Math.exp(-(tm - 270) / 30);
+        if (type === 'rebal') g += 0.9 * Math.exp(-(L - tm) / 45);
+        return g;
+      },
+      profile: function (L, step, type) {
+        var out = [], s = 0, b;
+        for (b = 0; b < L / step; b++) { var g = MS.ch08.shape(b * step + step / 2, L, type); out.push(g); s += g; }
+        return out.map(function (g) { return g / s; });
+      },
+      clock: function (m) {
+        var t = 570 + Math.round(m), hh = Math.floor(t / 60), mm = t % 60;
+        return hh + ':' + (mm < 10 ? '0' : '') + mm;
+      }
+    };
+    var C = MS.ch08;
+    var cfg = {
+      normal: { L: 390, auction: 0.075, ticks: [0, 90, 180, 270, 390] },
+      fomc: { L: 390, auction: 0.07, ticks: [0, 90, 180, 270, 390] },
+      rebal: { L: 390, auction: 0.22, ticks: [0, 90, 180, 270, 390] },
+      half: { L: 210, auction: 0.06, ticks: [0, 60, 120, 210] }
+    };
+    MS.interactive('#chart-8-1', '#ctl-8-1', [
+      { type: 'select', key: 'day', label: 'Day type', value: 'normal', options: [
+        { value: 'normal', label: 'Normal day' },
+        { value: 'fomc', label: 'FOMC announcement at 14:00' },
+        { value: 'rebal', label: 'Index rebalance day' },
+        { value: 'half', label: 'Half-day (13:00 close)' } ] }
+    ], function (v) {
+      var c = cfg[v.day], L = c.L, B = L / 5, rng = MS.rng(81), D = 60, b, d;
+      var base = C.profile(L, 5, v.day), days = [], auct = [];
+      for (d = 0; d < D; d++) {
+        var e = 0, tilt = rng.normal(0, 0.25), row = [], tot = 0;
+        for (b = 0; b < B; b++) {
+          e = 0.6 * e + 0.8 * rng.normal(0, 0.35);
+          var vv = base[b] * Math.exp(e + tilt * (b / B - 0.5));
+          row.push(vv); tot += vv;
+        }
+        var a = Math.min(0.5, c.auction * Math.exp(rng.normal(0, 0.25)));
+        for (b = 0; b < B; b++) row[b] = row[b] / tot * (1 - a) * 100;
+        days.push(row); auct.push(a * 100);
+      }
+      var med = [], band = [], first30 = 0, last30 = 0;
+      for (b = 0; b < B; b++) {
+        var col = days.map(function (r) { return r[b]; }), x = b * 5 + 2.5, m = MS.median(col);
+        med.push([x, m]); band.push([x, MS.quantile(col, 0.1), MS.quantile(col, 0.9)]);
+        if (b < 6) first30 += m;
+        if (b >= B - 6) last30 += m;
+      }
+      var ann = v.day === 'fomc' ? [{ type: 'vline', x: 270, label: 'FOMC release' }] : [];
+      return {
+        height: 300,
+        x: { label: 'Time (US Eastern)', domain: [0, L], tickValues: c.ticks, format: C.clock, tooltipFormat: function (m) { return C.clock(m - 2.5) + '–' + C.clock(m + 2.5); } },
+        y: { label: 'Share of daily volume per 5-min bucket (%)', zero: true },
+        series: [
+          { name: '10–90% of days', type: 'band', data: band, color: 1 },
+          { name: 'Median profile (forecast)', data: med, color: 1, format: function (y) { return y.toFixed(2) + '%'; } }
+        ],
+        annotations: ann,
+        readout: [
+          { label: 'First 30 min', value: first30.toFixed(1) + '%' },
+          { label: 'Last 30 min (continuous)', value: last30.toFixed(1) + '%' },
+          { label: 'Closing auction', value: MS.median(auct).toFixed(1) + '%' }
+        ]
+      };
+    });
+  });
+  </script>
+  <div class="callout eng">
+    <p class="callout-title">Engineering note · the volume-curve pipeline</p>
+    <ul>
+      <li><strong>Run it nightly.</strong> After the close, rebuild per-symbol curves from the consolidated tape.</li>
+      <li><strong>Separate auction prints from continuous trading.</strong> Use the trade sale-condition flags; matching on time alone mislabels late continuous prints.</li>
+      <li><strong>Drop halted intervals</strong> from both numerator and denominator.</li>
+      <li><strong>Shrink thin names toward a group curve.</strong> For illiquid names the five-minute shares are mostly noise. Pool curves across a liquidity or sector group and shrink each symbol's curve toward the group curve, with a weight that grows with the symbol's trade count.</li>
+      <li><strong>Version the event calendar</strong> (index events, expiries, macro releases, half-days, earnings) with the code, and keep separate curve families per event type.</li>
+      <li><strong>Handle cross-market sessions.</strong> The US and Europe change daylight-saving time on different weekends, so for a few weeks a year US–Europe overlap trading shifts by an hour. Curves for cross-listed names must be built in exchange-local time and mapped to UTC per day.</li>
+    </ul>
+  </div>
+  <pre data-label="Python · robust intraday profile"><code class="language-python">import pandas as pd
+
+def intraday_profile(trades: pd.DataFrame, bucket="5min", lookback=40,
+                     exclude_dates=(), session=("09:30", "15:59:59")) -> pd.Series:
+    """trades: DataFrame indexed by exchange-local timestamps with columns
+    ['size', 'is_auction', 'halted']. Returns a profile over continuous buckets summing to 1."""
+    cont = trades[~trades["is_auction"] & ~trades["halted"]]
+    cont = cont.between_time(*session)
+    vol = cont["size"].resample(bucket).sum()
+    vol = vol.between_time(*session)                      # drop overnight empty bins
+    df = vol.to_frame("v")
+    df["date"], df["bucket"] = df.index.date, df.index.time
+    df = df[~df["date"].isin(set(exclude_dates))]          # event calendar
+    grid = df.pivot_table(index="date", columns="bucket", values="v", aggfunc="sum").fillna(0.0)
+    grid = grid.iloc[-lookback:]
+    shares = grid.div(grid.sum(axis=1), axis=0)            # each day sums to 1
+    prof = shares.median(axis=0)                           # robust to one-off spikes
+    return prof / prof.sum()</code></pre>
+
+  <h3 id="ch08-forecast">Forecasting volume</h3>
+  <p>A static profile times a daily-volume forecast is the baseline. Better forecasts decompose volume into components that move at different speeds and update intraday as volume prints.</p>
+  <ul>
+    <li><strong>Multiplicative component models.</strong> <a class="cite" href="#ref-brownlees2011">Brownlees, Cipollini &amp; Gallo 2011</a> propose the component multiplicative error model (CMEM). Volume in bin \(i\) of day \(t\) is written as \(x_{t,i} = \eta_t\,\phi_i\,\mu_{t,i}\,\epsilon_{t,i}\): a daily component \(\eta_t\), a periodic intraday component \(\phi_i\), an intraday dynamic component \(\mu_{t,i}\) with GARCH-like persistence, and a unit-mean error. The daily and intraday dynamics update as bins print, so the forecast of the rest of the day adapts.</li>
+    <li><strong>State-space models.</strong> <a class="cite" href="#ref-chen2016">Chen, Feng &amp; Palomar 2016</a> take logs, which turns the multiplicative decomposition into an additive one: log-volume = daily level + seasonal profile + intraday dynamic + noise. They estimate it with a (robust) Kalman filter. The filter gives one-step-ahead and multi-step forecasts with uncertainty, and handles outliers better than models fitted in levels.</li>
+    <li><strong>Market and idiosyncratic factors.</strong> <a class="cite" href="#ref-bialkowski2008">Białkowski, Darolles &amp; Le Fol 2008</a> split each stock's turnover into a market-wide component, extracted by principal components across stocks, and a stock-specific component modelled with ARMA or SETAR dynamics. Updating the specific component during the day gives a "dynamic VWAP" with lower tracking error than the static curve.</li>
+  </ul>
+  <p>All three share a practical lesson. Most of the improvement over a static profile comes from correcting <em>persistent</em> deviations: a day that is heavier than usual in the morning tends to stay heavier for a while. A scheduler that conditions on what has already printed captures that, as the next section shows.</p>
+
+  <h3 id="ch08-vwap">VWAP: what tracking error is made of</h3>
+  <p>Split the horizon into buckets \(i = 1,\dots,B\) with market volume \(V_i\) and bucket-average price \(P_i\). The market VWAP is \(\bar P = \sum_i u_i P_i\), with realized weights \(u_i = V_i/\sum_j V_j\). The algorithm executes fractions \(w_i\) of its order (\(\sum_i w_i = 1\)) at prices \(P_i + c_i\), where \(c_i\) is its cost relative to the bucket average: spread, impact and the luck of the tactic layer. For a buy, the slippage against VWAP in price units is</p>
+  \[ \bar p - \bar P = \underbrace{\sum_i (w_i - u_i)\,P_i}_{\text{tracking}} \;+\; \underbrace{\sum_i w_i\,c_i}_{\text{execution}} . \]
+  <p>The execution term belongs to the tactic and routing layers. The tracking term belongs to the scheduler. Because both weight vectors sum to one, any constant can be subtracted from \(P_i\), so write \(P_i - P_0 = \sum_{j\le i}\Delta P_j\) and swap the order of summation:</p>
+  \[ \sum_i (w_i - u_i)(P_i - P_0) = \sum_j \Delta P_j \sum_{i\ge j}(w_i - u_i) = -\sum_{j} \Delta P_j\,\big(W_{j-1} - U_{j-1}\big), \]
+  <p>where \(W_j = \sum_{i\le j} w_i\) and \(U_j = \sum_{i\le j}u_i\) are cumulative fractions. The tracking error is a sum of price moves, each multiplied by how far the algorithm's cumulative execution was from the market's cumulative volume <em>before</em> that move. If price increments are martingale differences uncorrelated with that deviation, the tracking error has zero mean and</p>
+  <div class="keyeq">
+    <p class="callout-title">Key result · VWAP tracking risk</p>
+    \[ \Var\big[\text{tracking}\big] = \sum_j \sigma_j^2\, \E\big[(W_{j-1} - U_{j-1})^2\big], \tag{8.1} \]
+  </div>
+  <p>with \(\sigma_j^2\) the price variance in bucket \(j\). VWAP risk is price volatility multiplied by cumulative volume-curve error. A perfect curve forecast eliminates tracking risk entirely, whatever the volatility. A volatile stock with an unpredictable curve is where VWAP algorithms visibly miss. Two refinements matter in practice. First, volume and volatility are positively correlated, so the deviation and the price moves are not independent. <a class="cite" href="#ref-konishi2002">Konishi 2002</a> derives the optimal static slicing under such correlation, which tilts away from the plain expected-volume curve. Second, the stochastic-control formulations of <a class="cite" href="#ref-frei2015">Frei &amp; Westray 2015</a>, <a class="cite" href="#ref-gueant2014">Guéant &amp; Royer 2014</a> (who also price a <em>guaranteed</em> VWAP contract) and <a class="cite" href="#ref-cartea2016vwap">Cartea &amp; Jaimungal 2016</a> optimize tracking and execution cost jointly, with volume as a random process.</p>
+  <p>Equation (8.1) also says how to reduce tracking risk: keep \(W\) close to \(U\) as it happens. A <em>dynamic</em> VWAP schedule re-targets after every bucket. At the start of bucket \(j\) it knows realized volume \(R_{j-1}=\sum_{i&lt;j}V_i\), forecasts the remaining volumes \(\hat V_i\) for \(i\ge j\), and sets its cumulative target after bucket \(j\) to</p>
+  \[ W_j^{\text{target}} = \frac{R_{j-1} + \hat V_j}{R_{j-1} + \sum_{i\ge j}\hat V_i} . \]
+  <p>This pulls the schedule back toward the realized curve after every surprise, and uses any persistence in the volume shocks to anticipate the next bucket.</p>
+  <figure class="fig" id="fig-8-2">
+    <div class="controls" id="ctl-8-2"></div>
+    <div class="chart" id="chart-8-2"></div>
+    <figcaption><b>Figure 8.2</b> Distribution of full-day VWAP tracking error over 300 simulated days, for a static schedule that follows the forecast curve and a dynamic schedule that re-targets from realized volume. Simulated: 78 five-minute buckets on the curve of Figure 8.1; log-volume shocks are AR(1) with the chosen persistence and size, plus a day-level tilt (sd 0.3); 2% daily price volatility distributed in proportion to the volume curve. The dynamic schedule forecasts the next buckets from the last observed shock. Execution costs inside buckets are excluded, so only the scheduler's tracking term is shown.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    var C = MS.ch08, B = 78, prof = C.profile(390, 5, 'normal');
+    MS.interactive('#chart-8-2', '#ctl-8-2', [
+      { key: 'sd', label: 'Volume noise per bucket (log sd)', min: 0.1, max: 0.8, step: 0.05, value: 0.35, fmt: function (v) { return v.toFixed(2); } },
+      { key: 'phi', label: 'Persistence of volume shocks (φ)', min: 0, max: 0.95, step: 0.05, value: 0.7, fmt: function (v) { return v.toFixed(2); } },
+      { type: 'button', key: 'seed', label: 'Resample days' }
+    ], function (v) {
+      var M = 300, rng = MS.rng(800 + v.seed), sig = 0.02, sd = v.sd, phi = v.phi;
+      var sdI = sd * Math.sqrt(1 - phi * phi), Vb = new Array(B), lp = new Array(B), st = [], dy = [], b, i;
+      for (var d = 0; d < M; d++) {
+        var e = rng.normal(0, sd), tot = 0, tilt = rng.normal(0, 0.3);
+        for (b = 0; b < B; b++) {
+          if (b > 0) e = phi * e + sdI * rng.normal();
+          Vb[b] = prof[b] * Math.exp(e - sd * sd / 2 + tilt * (b / B - 0.5)); tot += Vb[b];
+        }
+        var l = 0;
+        for (b = 0; b < B; b++) { l += sig * Math.sqrt(prof[b]) * rng.normal(); lp[b] = Math.exp(l) - 1; }
+        var te = 0;
+        for (b = 0; b < B; b++) te += (prof[b] - Vb[b] / tot) * lp[b];
+        st.push(te * 1e4);
+        var R = 0, W = 0, te2 = 0;
+        for (b = 0; b < B; b++) {
+          var wb;
+          if (b === B - 1) wb = 1 - W;
+          else {
+            var eL = b > 0 ? Math.log(Vb[b - 1] / prof[b - 1]) + sd * sd / 2 : 0, rem = 0, ph = 1, nx = 0;
+            for (i = b; i < B; i++) {
+              ph *= phi;
+              var f = prof[i] * Math.exp(ph * eL - 0.5 * sd * sd * ph * ph);
+              if (i === b) nx = f;
+              rem += f;
+            }
+            wb = Math.max(0, (R + nx) / (R + rem) - W);
+          }
+          W += wb; te2 += (wb - Vb[b] / tot) * lp[b]; R += Vb[b];
+        }
+        dy.push(te2 * 1e4);
+      }
+      var lim = Math.max(5, Math.ceil(Math.max(Math.abs(MS.quantile(st, 0.005)), Math.abs(MS.quantile(st, 0.995))) / 5) * 5);
+      var hs = MS.hist(st, { bins: 30, domain: [-lim, lim] }), hd = MS.hist(dy, { bins: 30, domain: [-lim, lim] });
+      var sS = MS.std(st), sD = MS.std(dy);
+      return {
+        height: 290,
+        x: { label: 'Tracking error vs market VWAP (bps, positive = cost)', domain: [-lim, lim] },
+        y: { label: 'Days', zero: true },
+        series: [
+          { name: 'Static curve', type: 'area', data: hs, color: 2, format: function (y) { return y.toFixed(0) + ' days'; } },
+          { name: 'Dynamic re-targeting', type: 'area', data: hd, color: 1, format: function (y) { return y.toFixed(0) + ' days'; } }
+        ],
+        readout: [
+          { label: 'sd static', value: sS.toFixed(1) + ' bps' },
+          { label: 'sd dynamic', value: sD.toFixed(1) + ' bps' },
+          { label: 'Reduction', value: (100 * (1 - sD / sS)).toFixed(0) + '%' }
+        ]
+      };
+    });
+  });
+  </script>
+  <p>With the default settings the static schedule's tracking error has a standard deviation of about 10 bps and the dynamic one about 6. Turn the persistence down to zero and the gap narrows, because there is less to anticipate, although re-targeting still corrects accumulated errors. Push the noise up and both widen. Much of the remaining error is made at the open, where both volume and volatility are highest and the dynamic schedule has not yet observed anything. This is why some VWAP algorithms start slightly behind the curve and let the first prints inform the rest of the day.</p>
+  <pre data-label="Python · dynamic VWAP target"><code class="language-python">import numpy as np
+
+def dynamic_vwap_target(profile, realized, phi=0.7, shock_sd=0.35):
+    """Cumulative fraction of the order to have executed after the next bucket.
+    profile:  forecast volume shares per bucket (sums to 1)
+    realized: market volumes already printed in buckets 0..j-1 (same units as profile * daily volume)
+    Volumes are modelled as profile * exp(e) with AR(1) log shocks e."""
+    j = len(realized)
+    if j == len(profile) - 1:
+        return 1.0                                          # last bucket: complete
+    R = float(np.sum(realized))
+    scale = R / max(np.sum(profile[:j]), 1e-12) if j else 1.0      # realized vs forecast level
+    e_last = np.log(realized[-1] / (scale * profile[j - 1])) if j else 0.0
+    k = np.arange(1, len(profile) - j + 1)
+    fwd = scale * profile[j:] * np.exp(phi**k * e_last - 0.5 * shock_sd**2 * phi**(2 * k))
+    return (R + fwd[0]) / (R + fwd.sum())</code></pre>
+  <div class="callout pitfall">
+    <p class="callout-title">Pitfall · the benchmark that moves with you</p>
+    <p>Market VWAP includes your own prints. If your volume is a fraction \(\phi\) of the total over the interval, then \(\bar P = \phi\,\bar p + (1-\phi)\bar P_{\text{others}}\), and the reported slippage is \(\bar p - \bar P = (1-\phi)(\bar p - \bar P_{\text{others}})\). At 30% participation, a true 10 bps cost against everyone else shows up as 7 bps. At 100% it shows as zero. Large VWAP orders look cheap precisely because they move their own benchmark. Always report arrival-price slippage next to VWAP slippage (<a href="#ch01">Chapter 1</a>), and be suspicious of any VWAP performance that improves with order size.</p>
+  </div>
+
+  <h3 id="ch08-pov">POV: following realized volume</h3>
+  <p>A percentage-of-volume algorithm targets a fixed share \(\rho\) of market volume as it prints. Since its own fills are part of market volume, the share it must take of <em>other participants'</em> volume \(V^{\text{oth}}\) is larger than \(\rho\): if your volume is \(q = \rho(q + V^{\text{oth}})\), then</p>
+  \[ q = \frac{\rho}{1-\rho}\,V^{\text{oth}} . \]
+  <p>At \(\rho = 20\%\) you must match 25% of everyone else's volume, and at \(\rho = 33\%\) half of it. The tactic layer has to find that liquidity, often by crossing the spread, so high participation rates are expensive in a way the headline number hides.</p>
+  <p>POV has no completion guarantee. Its expected duration is \(T \approx X(1-\rho)/(\rho\,\hat V^{\text{oth}}_{\text{rate}})\), random because volume is random. It is a natural choice when the trader cares more about footprint than about timing. Its failure modes are mechanical:</p>
+  <ul>
+    <li><strong>Chasing spikes.</strong> A large block print or a burst of volume raises the target instantly, and a naive POV rushes to catch up, often at the worst moment, when the burst has moved the price. Most implementations exclude block prints, auction prints and other prints that were not accessible to the algorithm, and cap the catch-up rate.</li>
+    <li><strong>Lag.</strong> The algorithm can only react to volume it has seen, so it is always slightly behind in a rising market and ahead in a falling one. Short reaction intervals reduce the lag but produce a sawtooth of small child orders that is easy to detect.</li>
+    <li><strong>Feedback.</strong> Your own prints attract other algorithms and raise volume, which raises your target. Counting only others' volume, as above, removes the direct loop. The indirect loop through other participants remains.</li>
+    <li><strong>Limit prices.</strong> When the price trades through the limit, POV stops and falls behind. When the price comes back it faces a choice: catch up (and pay for the burst) or forgive the shortfall. That policy must be explicit, because it changes the cost distribution.</li>
+  </ul>
+  <figure class="fig" id="fig-8-3">
+    <div class="controls" id="ctl-8-3"></div>
+    <div class="chart" id="chart-8-3"></div>
+    <figcaption><b>Figure 8.3</b> A POV order of 150,000 shares (3% of ADV) against one simulated day. The target is \(\rho/(1-\rho)\) times the counted volume of others. The algorithm reacts with a one-minute lag and caps each minute's child quantity at three times its average rate. Simulated: minute volumes from the Figure 8.1 curve with log-normal noise (sd 0.5, AR(1) φ = 0.5) for a 5M-share ADV, plus three block prints of 60,000–160,000 shares at random times. Toggle whether blocks count toward the target to see the algorithm chase them.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    var C = MS.ch08, L = 390;
+    var prof = C.profile(L, 1, 'normal');
+    MS.interactive('#chart-8-3', '#ctl-8-3', [
+      { key: 'rho', label: 'Target participation ρ', min: 0.05, max: 0.3, step: 0.01, value: 0.1, fmt: function (v) { return (100 * v).toFixed(0) + '%'; } },
+      { type: 'toggle', key: 'blocks', label: 'Count block prints toward volume', value: true },
+      { type: 'button', key: 'seed', label: 'New day' }
+    ], function (v) {
+      var rng = MS.rng(500 + v.seed), ADV = 5e6, X = 150000, k = v.rho / (1 - v.rho);
+      var others = [], blk = new Array(L).fill(0), e = 0, m;
+      for (m = 0; m < L; m++) { e = 0.5 * e + Math.sqrt(0.75) * rng.normal(0, 0.5); others.push(ADV * 0.925 * prof[m] * Math.exp(e - 0.125)); }
+      var blockTimes = [];
+      for (var j = 0; j < 3; j++) { var bt = 30 + rng.int(330); blk[bt] += 60000 + 100000 * rng(); blockTimes.push(bt); }
+      var cap = 3 * k * ADV / L, done = 0, counted = 0, oursTot = 0, othTot = 0, maxChild = 0, tDone = null;
+      var tgt = [[0, 0]], exe = [[0, 0]];
+      for (m = 0; m < L; m++) {
+        var target = Math.min(X, k * counted);                 /* decided from volume seen so far */
+        var child = Math.min(Math.max(0, target - done), cap, X - done);
+        done += child; maxChild = Math.max(maxChild, child);
+        if (tDone === null) { oursTot += child; othTot += others[m] + blk[m]; }
+        if (done >= X - 1e-6 && tDone === null) tDone = m + 1;
+        counted += others[m] + (v.blocks ? blk[m] : 0);
+        tgt.push([m + 1, Math.min(X, k * counted) / 1000]);
+        exe.push([m + 1, done / 1000]);
+      }
+      var ann = blockTimes.sort(function (a, b) { return a - b; }).map(function (bt, i) { return { type: 'vline', x: bt + 0.5, label: i === 0 ? 'block print' : '' }; });
+      return {
+        height: 300,
+        x: { label: 'Time (US Eastern)', domain: [0, L], tickValues: [0, 90, 180, 270, 390], format: C.clock, tooltipFormat: C.clock },
+        y: { label: 'Cumulative shares (thousands)', domain: [0, 160] },
+        series: [
+          { name: 'Target: ρ/(1−ρ) × counted volume of others', data: tgt, color: 'ink', dash: true, format: function (y) { return y.toFixed(1) + 'K'; } },
+          { name: 'Executed', type: 'step', data: exe, color: 1, format: function (y) { return y.toFixed(1) + 'K'; } }
+        ],
+        annotations: ann.concat([{ type: 'hline', y: X / 1000, label: 'order size', align: 'left' }]),
+        readout: [
+          { label: 'Completed at', value: tDone !== null ? C.clock(tDone) : 'not by the close' },
+          { label: 'Realized participation', value: (100 * oursTot / (oursTot + othTot)).toFixed(1) + '%' },
+          { label: 'Largest 1-min child', value: Math.round(maxChild).toLocaleString('en-US') + ' sh' }
+        ]
+      };
+    });
+  });
+  </script>
+  <p>When block prints count, each block lifts the target by \(\rho/(1-\rho)\) times its size and the executed line chases it at the capped rate for several minutes. The realized participation then overshoots the nominal rate during exactly the periods when the market is busy with someone else's large trade. Excluding the blocks keeps the algorithm on its rhythm. It also lowers realized participation of total printed volume below \(\rho\), because the blocks still print. Whether that is the right choice depends on whether the block reflects liquidity you could have accessed.</p>
+
+  <h3 id="ch08-close">Trading the close</h3>
+  <p>The closing auction sets the official close used for fund NAVs, index levels and many benchmarks. In US stocks it carries about 7.5% of daily volume. <a class="cite" href="#ref-bogousslavsky2023">Bogousslavsky &amp; Muravyev 2023</a> link closing volume to ETF and passive-fund ownership and to institutional rebalancing, and find that deviations of the auction price revert quickly and almost completely on average. Two consequences follow for execution. The auction is a deep pool of natural liquidity, especially from index-tracking flow. And the price you get there carries a temporary component that you pay even though it later disappears.</p>
+  <p>A close-benchmark algorithm has two parts. The continuous part trades a ramp into the close, weighted toward the last hour, to track a price that is not yet known. The auction part submits market-on-close (MOC) or limit-on-close (LOC) orders. US primary listing exchanges stop accepting new MOC/LOC orders a few minutes before the close (around 15:50 Eastern on the main venues; check each exchange's current rules) and publish imbalance information from then until the auction.</p>
+  <ul>
+    <li><strong>Size the auction order as a fraction of expected auction volume</strong>, not of the parent order. Your order adds to the auction imbalance, and the clearing price moves to absorb it. A cap of a modest fraction of the historical auction size, adjusted for day type, is common. Index rebalance days can absorb far more.</li>
+    <li><strong>Read the imbalance feed.</strong> If the published imbalance is on the opposite side to your order, for example a buy imbalance when you are selling, your order offsets it and is cheap liquidity. If it is on your side, adding to it pushes the clearing price against you. Late-stage logic that converts some auction quantity back to continuous trading, or vice versa, is where close algos differ most.</li>
+    <li><strong>Remember the reversion.</strong> Bogousslavsky and Muravyev's evidence that auction deviations revert means a seller who pushes the close down pays the temporary part, and so does anyone measured against that close. A close benchmark is self-referential in the same way as VWAP: a large MOC order moves the price it is measured against.</li>
+  </ul>
+
+  <h3 id="ch08-is">Implementation-shortfall algorithms and volume time</h3>
+  <p>An IS algorithm is the Almgren–Chriss schedule of <a href="#ch07">Chapter 7</a> with a user-facing urgency knob, adapted to the volume curve. The adaptation is cleaner than it looks. Define <em>volume time</em> as the expected cumulative fraction of the day's volume,</p>
+  \[ U(t) = \int_0^t \frac{\hat V(s)}{V_D}\,ds \in [0,1], \]
+  <p>where \(\hat V(s)\) is the forecast volume rate and \(V_D\) the forecast daily volume. Suppose temporary impact depends on participation, so that its cost rate is \(\eta' v^2/\hat V(t)\), and suppose price variance accrues in proportion to volume (a reasonable first approximation intraday). Writing \(v = -\dot x = -x'(U)\,\hat V(t)/V_D\), the impact cost becomes \(\frac{\eta'}{V_D}\int_0^1 x'(U)^2\,dU\) and the risk becomes \(\sigma_D^2\int_0^1 x(U)^2\,dU\). This is exactly the Almgren–Chriss problem with \(U\) in place of \(t\). So</p>
+  \[ x(t) = X\,\frac{\sinh\big(\kappa_U(1-U(t))\big)}{\sinh(\kappa_U)}, \]
+  <p>and in the limit of no urgency, \(\kappa_U \to 0\), the schedule is \(x(t) = X\big(1-U(t)\big)\), which is VWAP. <strong>VWAP is TWAP in volume time, and IS is Almgren–Chriss in volume time.</strong> A single scheduler implementation covers both, with \(\kappa_U\) mapped from the urgency setting (low, medium, high to, say, \(\kappa_U\) of 1, 3 and 8), and with the closing auction as the final bucket of \(U\).</p>
+
+  <h3 id="ch08-engineering">Engineering the scheduler</h3>
+  <p>The target curve is the easy part. The production scheduler spends most of its code on the gap between the target and reality, and on not being predictable.</p>
+  <ul>
+    <li><strong>Participation bands.</strong> Whatever the curve says, keep realized participation within \([\rho_{\min}, \rho_{\max}]\) of market volume measured over a rolling window. The upper band limits footprint and impact when volume dries up; the lower band avoids the information leak of an order that visibly stalls.</li>
+    <li><strong>Catch-up logic.</strong> When the algorithm falls behind, by fills lagging or by a limit price binding, spread the shortfall over the next several buckets rather than sending it at once. The catch-up horizon should shrink with urgency and with time remaining. When the algorithm is ahead, slow down but do not stop: a long silence followed by resumption is a recognizable pattern.</li>
+    <li><strong>Randomization.</strong> Child order sizes and inter-arrival times drawn from a narrow fixed grid are easy to detect by autocorrelation of trade sizes and timing. Draw sizes around the target (for example ±30%), jitter timing with random inter-arrival intervals, avoid repeated identical quantities, and vary venues (<a href="#ch11">Chapter 11</a>). Randomize around the schedule, never away from it: the cumulative target stays deterministic.</li>
+    <li><strong>Completion.</strong> If the order must finish by a time, the last buckets switch to more aggressive tactics, and the closing auction serves as the completion valve for anything left. Make the policy for unfinished quantity explicit (complete at any price, complete within a limit, or return to the trader), because it drives the opportunity-cost term of the shortfall.</li>
+    <li><strong>Halts and pauses.</strong> A trading halt or limit-up/limit-down pause invalidates the volume curve for the rest of the day. Freeze the schedule during the pause and re-plan after the reopening auction with a fresh volume forecast, instead of trying to catch up on the time that was lost.</li>
+    <li><strong>In-flight accounting.</strong> The scheduler must count working child orders as well as fills when computing how far behind it is, or it will double-send while acknowledgements are in flight.</li>
+  </ul>
+  <div class="callout eng">
+    <p class="callout-title">Engineering note</p>
+    <p>Treat the scheduler as a pure function: (parent state, market state, forecasts, clock) → target cumulative quantity for the next decision point, plus band limits. Keep all side effects (order placement, cancels) in the tactic layer. This makes the scheduler trivial to replay against historical data for TCA (<a href="#ch13">Chapter 13</a>) and to test exhaustively: halts, early closes, a zero-volume bucket, a limit price that never becomes reachable, a parent amended mid-flight. Each of these is a unit test with a fixed market tape.</p>
+  </div>
+  <div class="callout pitfall">
+    <p class="callout-title">Pitfall</p>
+    <p>Building the curve with realized total daily volume in the denominator and then backtesting the scheduler on the same days leaks the future: the backtest "knows" how much volume the day will have. Forecast the daily total from information available before the open, update it only from volume already printed, and run backtests strictly out of sample over the lookback window. Tracking error measured with look-ahead curves can be understated by half.</p>
+  </div>
+
+  <div class="takeaways">
+    <h4>Takeaways</h4>
+    <ul>
+      <li>Every schedule is a contract with a benchmark. TWAP, VWAP, POV, Close and IS differ in what their target trajectory tracks and in which risk they hand back to the trader.</li>
+      <li>Estimate the intraday curve from day-normalized bucket shares with a robust median over 20–60 days. Treat the auction separately, and keep an event calendar with its own curve families.</li>
+      <li>VWAP tracking variance is \(\sum_j\sigma_j^2\E[(W_{j-1}-U_{j-1})^2]\): price volatility times cumulative volume-curve error. Dynamic re-targeting from realized volume cuts it materially.</li>
+      <li>POV must take \(\rho/(1-\rho)\) of others' volume, has no completion guarantee, and chases spikes unless block and auction prints are excluded and catch-up is capped.</li>
+      <li>VWAP is TWAP in volume time, and IS is Almgren–Chriss in volume time, so a single scheduler can serve both. Most of the production code handles bands, catch-up, randomization, halts and completion.</li>
+    </ul>
+  </div>
+</section>

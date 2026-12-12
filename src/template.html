@@ -1,0 +1,57 @@
+<svg class="sprite" width="0" height="0" aria-hidden="true" focusable="false" style="position:absolute">
+  <defs>
+    <marker id="dg-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" class="dg-arrowhead"/>
+    </marker>
+    <marker id="dg-arrow-s1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" class="dg-arrowhead-s1"/>
+    </marker>
+    <marker id="dg-arrow-s2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" class="dg-arrowhead-s2"/>
+    </marker>
+  </defs>
+</svg>
+<script>{{CHARTS_JS}}</script>
+<div class="layout">
+  <nav class="rail" aria-label="Chapters">
+    <p class="toc-title">Contents</p>
+    {{TOC}}
+  </nav>
+  <main id="top">
+    <div class="col">
+{{CONTENT}}
+    </div>
+  </main>
+</div>
+<script>
+(function () {
+  var rail = document.querySelector('.rail');
+  var items = Array.prototype.slice.call(document.querySelectorAll('.rail .toc > li'));
+  var sections = Array.prototype.slice.call(document.querySelectorAll('section.chapter'));
+  var current = null;
+  function update() {
+    var y = (window.scrollY || window.pageYOffset || 0) + 140, cur = null;
+    for (var i = 0; i < sections.length; i++) if (sections[i].offsetTop <= y) cur = sections[i];
+    var id = cur ? cur.id : null;
+    if (id === current) return;
+    current = id;
+    items.forEach(function (li) {
+      var on = li.getAttribute('data-target') === id;
+      li.classList.toggle('active', on);
+      if (on && rail && rail.scrollHeight > rail.clientHeight) {
+        var top = li.offsetTop - rail.clientHeight / 3;
+        rail.scrollTop = Math.max(0, top);
+      }
+    });
+  }
+  var ticking = false;
+  window.addEventListener('scroll', function () {
+    if (ticking) return;
+    ticking = true;
+    (window.requestAnimationFrame || setTimeout)(function () { ticking = false; update(); });
+  }, { passive: true });
+  update();
+  var mob = document.querySelector('.toc-mobile');
+  if (mob) mob.addEventListener('click', function (e) { if (e.target.closest && e.target.closest('a')) mob.open = false; });
+})();
+</script>

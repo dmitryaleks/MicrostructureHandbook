@@ -1,0 +1,443 @@
+<section class="chapter" id="ch14" data-num="14" data-short="Simulation and learning">
+  <header class="ch-head">
+    <p class="eyebrow"><span class="ch-num">Chapter 14</span><span>Research tooling</span></p>
+    <h2>Simulation and learning: testing execution logic before it touches the market</h2>
+    <p class="lede">Every change to an execution algorithm is a bet that it will lower slippage. Live experiments (Chapter 13) settle that bet, but they are slow and they spend real money. Simulators and learned models are how a team narrows the candidates first. Both carry a trap specific to execution: the data you replay was generated without your orders in it. This chapter covers how to build simulators that respect that fact, how to validate them, and how reinforcement learning, bandits and supervised fill models fit on top without fooling you.</p>
+  </header>
+
+  <h3 id="ch14-counterfactual">Why execution backtests lie</h3>
+  <p>An alpha backtest asks what would have happened to a position. An execution backtest asks what would have happened to the market if you had been in it. Historical data answers the first question and is silent on the second. Three biases follow, and each one makes a strategy look better than it is.</p>
+  <ol>
+    <li><strong>Fill bias.</strong> Naive replay fills a passive order as soon as a trade prints at its price, or the price touches its level. In a FIFO book your order joined the back of the queue, and every share ahead of it must trade or cancel first. Touch-fill replay therefore overstates passive fill rates and the spread you appear to capture.</li>
+    <li><strong>Impact omission.</strong> Replayed prices do not react to your trades. An aggressive strategy replayed without an impact model pays only the spread, while in reality it pays the impact of Chapter 5. For a buy of 10% of ADV in a stock with 2% daily volatility, the square-root law with \(Y\approx 1\) puts that missing cost near \(\sigma\sqrt{Q/V} = 0.02\times\sqrt{0.1}\approx 63\) bps.</li>
+    <li><strong>Reaction omission.</strong> Other participants respond to your quotes and trades. A large resting bid raises the queue imbalance, and Chapter 9 showed that imbalance predicts the next mid move. Your own order makes it more likely that the price leaves your level before you fill. Historical data, which never contained your order, cannot show this.</li>
+  </ol>
+  <p>Figure 14.1 makes the first and third biases concrete with a queue model. A passive buy joins the best bid behind some queue. Market sells arrive as a Poisson process, the queue ahead thins through cancellations, and the price can tick away from the level before the order fills. Three estimates of the probability of a complete fill are compared. <em>Touch replay</em> fills at the first sell print. <em>Queue-aware replay</em> fills when cumulative sell volume clears the queue ahead plus the order itself. The <em>live</em> curve adds one reaction: the extra size raises the imbalance and with it the rate at which the price ticks away.</p>
+  <figure class="fig" id="fig-14-1">
+    <div class="controls" id="ctl-14-1"></div>
+    <div class="chart" id="chart-14-1"></div>
+    <figcaption><b>Figure 14.1</b> Replay bias for a passive buy order. Simulated: 2,000 paths; market sells arrive at 0.4/s with exponential sizes (mean 150 shares); the queue ahead decays by cancellations at 1%/s; the price leaves the level at rate 1/90 s in replay, multiplied by \(1 + 1.5\,q_{\text{own}}/(q_{\text{ahead}}+q_{\text{own}})\) live. A price move away counts as no fill. All three curves share the same random draws, so their differences are pure model differences.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    MS.interactive('#chart-14-1', '#ctl-14-1', [
+      { key: 'ahead', label: 'Queue ahead when the order joins (shares)', min: 0, max: 4000, step: 100, value: 1500, fmt: function (v) { return MS.fmt.int(v); } },
+      { key: 'own', label: 'Our order size (shares)', min: 100, max: 2000, step: 100, value: 500, fmt: function (v) { return MS.fmt.int(v); } }
+    ], function (v) {
+      var rng = MS.rng(1401), P = 2000, Tmax = 120, mu = 0.4, meanSize = 150, theta = 0.01, nu0 = 1 / 90;
+      var nuLive = nu0 * (1 + 1.5 * v.own / (v.ahead + v.own));
+      var tN = [], tQ = [], tL = [];
+      for (var p = 0; p < P; p++) {
+        var e = -Math.log(1 - rng());
+        var awayHist = e / nu0, awayLive = e / nuLive;
+        var t = 0, cum = 0, first = Infinity, fq = Infinity;
+        for (;;) {
+          t += rng.exp(mu);
+          if (t > Tmax) break;
+          if (first === Infinity) first = t;
+          cum += rng.exp(1 / meanSize);
+          if (cum >= v.ahead * Math.exp(-theta * t) + v.own) { fq = t; break; }
+        }
+        tN.push(first < awayHist ? first : Infinity);
+        tQ.push(fq < awayHist ? fq : Infinity);
+        tL.push(fq < awayLive ? fq : Infinity);
+      }
+      var grid = MS.linspace(0, Tmax, 121);
+      function curve(arr) {
+        var s = arr.slice().sort(function (a, b) { return a - b; }), j = 0;
+        return grid.map(function (g) { while (j < s.length && s[j] <= g) j++; return [g, j / s.length]; });
+      }
+      var cN = curve(tN), cQ = curve(tQ), cL = curve(tL);
+      var at60 = function (c) { return MS.fmt.pct(c[60][1], 0); };
+      return {
+        height: 300,
+        x: { label: 'Seconds since the order joined the queue', domain: [0, Tmax] },
+        y: { label: 'P(order completely filled)', domain: [0, 1], format: function (y) { return MS.fmt.pct(y, 0); } },
+        series: [
+          { name: 'Touch replay', data: cN, color: 'muted', dash: true, label: 'end' },
+          { name: 'Queue-aware replay', data: cQ, color: 1, label: 'end' },
+          { name: 'Live (with reaction)', data: cL, color: 'ink', label: 'end' }
+        ],
+        annotations: [{ type: 'vline', x: 60, label: '60 s' }],
+        readout: [
+          { label: 'Fill by 60 s, touch replay', value: at60(cN) },
+          { label: 'queue-aware', value: at60(cQ) },
+          { label: 'live', value: at60(cL) }
+        ]
+      };
+    });
+  });
+  </script>
+  <p>The gap between the dashed and blue curves is the price of ignoring queue position. It is large whenever the queue is long, which is the normal state in large-tick names (Chapters 2 and 12). The gap between the blue and black curves is the price of ignoring reactions. It grows with the size of your order relative to the queue, and no amount of replay data can remove it, because the data never contained your order. Only a model of how the market responds, or a live experiment, can.</p>
+  <p>These biases compound inside a strategy comparison. A passive-heavy tactic evaluated by touch replay looks both cheaper (fake spread capture) and more complete (fake fills) than an aggressive one. Teams that trust such a backtest ship the passive tactic and then see slippage rise, because the real fills are fewer and the ones that do happen are adversely selected (Chapter 10).</p>
+
+  <h3 id="ch14-ladder">A ladder of simulators</h3>
+  <p>No simulator answers every question. Climb only as high as the question requires: each rung captures more of the market's response and costs more to build, calibrate and trust.</p>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Rung</th><th>What it captures</th><th>What it misses</th><th>Good for</th></tr></thead>
+      <tbody>
+        <tr><td>Touch replay</td><td>Historical prices, spreads, timing</td><td>Queue position, impact, reactions</td><td>Aggressive-only logic, data plumbing tests</td></tr>
+        <tr><td>Replay + impact overlay</td><td>Your price footprint via a propagator (Chapter 6)</td><td>Queue position, others' reactions to quotes</td><td>Scheduler and sizing research</td></tr>
+        <tr><td>Queue-aware MBO replay</td><td>Exact queue ahead, cancellations ahead, trade-through fills</td><td>Reactions to your resting orders</td><td>Placement and cancel logic, fill models</td></tr>
+        <tr><td>Stochastic LOB model</td><td>Order flow as a calibrated random process that responds to the book state</td><td>Strategic behaviour, regime shifts</td><td>Policy search, RL training, stress tests</td></tr>
+        <tr><td>Agent-based market</td><td>Interacting strategies, latency, feedback</td><td>Faithful calibration to a specific stock and day</td><td>Mechanism questions, market design, robustness</td></tr>
+        <tr><td>Generative order-flow models</td><td>Rich joint statistics of real flow</td><td>Validated counterfactual response to new actions</td><td>Scenario generation, with care</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h4>Replay with an impact overlay</h4>
+  <p>The cheapest upgrade keeps the historical tape and shifts it by your own footprint. With the propagator model of Chapter 6, your child trades \(i\) at times \(t_i\) with signs \(d\) and sizes \(q_i\) move the simulated mid away from the historical mid \(m_t\):</p>
+  \[ \tilde m_t \;=\; m_t \;+\; d \sum_{i:\,t_i \lt t} G(t-t_i)\,\Psi(q_i), \]
+  <p>where \(G\) is the decaying kernel and \(\Psi\) a concave per-trade impact (for example \(\Psi(q)\propto \sqrt{q}\) with a prefactor calibrated so that a full metaorder reproduces the square-root law). Your fills then price off \(\tilde m_t\) and the historical spread. This captures the cost of trading fast and the benefit of letting impact decay. It still assumes that historical order flow would have arrived exactly as it did, which is why it fits scheduling research better than tactic research.</p>
+
+  <h4>Queue-aware replay from market-by-order data</h4>
+  <p>With market-by-order (MBO) data you know every resting order ahead of yours, so you can track a <em>virtual order</em> exactly. Insert it at the tail of its price level at submission time (plus your measured order-entry latency). Shrink the queue ahead when orders ahead cancel or trade. Credit the virtual order with a fill when the tape shows an execution against an order that sits <em>behind</em> it, because in the counterfactual that volume would have hit you first. A trade at a worse price than your level means the level was cleared, so the virtual order fills completely.</p>
+  <pre data-label="Python"><code class="language-python">from dataclasses import dataclass, field
+
+@dataclass
+class VirtualQueueOrder:
+    """One virtual passive order replayed against market-by-order (MBO) events.
+
+    Assumes strict price-time priority and fully displayed orders. Hidden and
+    iceberg refills, and venue-specific priority rules, need extra handling.
+    The virtual order never interacts with real flow, so fills are estimates.
+    """
+    side: str                      # 'B' (resting bid) or 'S' (resting ask)
+    price: int                     # integer ticks
+    remaining: int
+    ahead: dict                    # order_id -> displayed qty ahead of us (FIFO)
+    fills: list = field(default_factory=list)   # (ts, qty)
+
+    def _traded_through(self, px: int) -> bool:
+        return px < self.price if self.side == "B" else px > self.price
+
+    def on_event(self, ev) -> None:
+        # ev: type in {'add','cancel','execute'}, side = side of the RESTING order,
+        # order_id = resting order id, price (ticks), qty, ts
+        if self.remaining == 0 or ev.side != self.side:
+            return
+        if ev.type == "cancel" and ev.order_id in self.ahead:
+            self._consume_ahead(ev.order_id, ev.qty)          # cancels ahead move us up
+        elif ev.type == "execute" and ev.price == self.price:
+            if ev.order_id in self.ahead:
+                self._consume_ahead(ev.order_id, ev.qty)      # liquidity ahead of us traded
+            else:
+                q = min(ev.qty, self.remaining)              # real fill behind us: we were first
+                self.remaining -= q
+                self.fills.append((ev.ts, q))
+        elif ev.type == "execute" and self._traded_through(ev.price):
+            self.fills.append((ev.ts, self.remaining))       # level cleared: complete fill
+            self.remaining = 0
+
+    def _consume_ahead(self, oid, qty):
+        left = self.ahead[oid] - qty
+        if left > 0:
+            self.ahead[oid] = left
+        else:
+            del self.ahead[oid]</code></pre>
+  <div class="callout eng">
+    <p class="callout-title">Engineering note</p>
+    <ul>
+      <li><strong>Modify semantics.</strong> On most venues a size reduction keeps queue priority and a price change or size increase loses it. Encode each venue's rule, because a cancel/replace policy (Chapter 10) is only as good as the priority model behind it.</li>
+      <li><strong>Price-level data only.</strong> With market-by-price (MBP) data you cannot see which orders cancel. The usual assumptions are that cancellations come from the back of the queue (optimistic for you) or are spread pro rata (neutral). Run both and report the band, never a single number.</li>
+      <li><strong>Latency.</strong> Insert the virtual order at the decision time plus a sampled order-entry latency drawn from your own acknowledgement logs, not at the decision time itself.</li>
+      <li><strong>Determinism.</strong> Seed every random choice and version the input data. A simulation result you cannot reproduce bit-for-bit cannot settle an argument.</li>
+    </ul>
+  </div>
+
+  <h4>Stochastic order-book models</h4>
+  <p>To train or stress a policy on states that rarely occur in history, you need a generator of order flow. <a class="cite" href="#ref-cont2010">Cont, Stoikov &amp; Talreja 2010</a> model the book as a continuous-time Markov chain. Limit orders arrive at each price level at Poisson rates that fall with distance from the opposite best quote, market orders arrive at a constant rate, and each resting order cancels at a constant rate, so total cancellations scale with queue size. The model gives closed-form probabilities for events such as "the mid moves up next" or "my order executes before the mid moves".</p>
+  <p>The queue-reactive model of <a class="cite" href="#ref-huang2015">Huang, Lehalle &amp; Rosenbaum 2015</a> lets the arrival, cancellation and market order intensities at each level depend on the current queue sizes. That dependence is what produces realistic queue dynamics, such as faster depletion of short queues, and it makes the model a natural environment for placement and cancel policies. Both models are calibrated from MBO data by counting events per queue-size state.</p>
+
+  <h4>Agent-based and generative simulators</h4>
+  <p>Agent-based simulators such as ABIDES (<a class="cite" href="#ref-byrd2020">Byrd, Hybinette &amp; Balch 2020</a>) run an exchange matching engine against a population of strategies (noise traders, market makers, momentum and value agents) with explicit network latency. They are the only rung where other participants respond strategically to you. They are also the hardest to calibrate to a particular stock on a particular day, so use them to answer mechanism questions ("does randomizing child timing reduce detectability?") rather than to predict basis points.</p>
+  <p>Deep generative models trained on order flow reproduce many joint statistics of real data. Treat them with care for execution work. Matching the distribution of historical flow says nothing about how that flow would respond to an action the model never saw. Use them for scenario generation, and validate any counterfactual claim against queue-aware replay or a live test.</p>
+
+  <h3 id="ch14-validation">Validating a simulator with stylized facts</h3>
+  <p>A simulator earns trust by reproducing facts it was not explicitly fitted to. Calibrate on one set of statistics and validate on another, on held-out days. The list below draws on Chapters 2, 5, 6 and 9 and on <a class="cite" href="#ref-bouchaud2018">Bouchaud et al. 2018</a>.</p>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Stylized fact</th><th>How to measure it in the simulator</th><th>What real markets show</th></tr></thead>
+      <tbody>
+        <tr><td>Spread distribution</td><td>Fraction of time at 1, 2, 3+ ticks</td><td>Large-tick names sit at one tick most of the time; small-tick names spread over many</td></tr>
+        <tr><td>Trade-sign memory</td><td>Autocorrelation \(C(\ell)\) of trade signs on log–log axes</td><td>Slow power-law decay \(C(\ell)\sim\ell^{-\gamma}\) with \(\gamma\lt 1\) (<a class="cite" href="#ref-lillo2004">Lillo &amp; Farmer 2004</a>)</td></tr>
+        <tr><td>Diffusive prices</td><td>Variance of mid changes against horizon</td><td>Roughly linear beyond the microstructure-noise scale, despite sign memory</td></tr>
+        <tr><td>Square-root impact</td><td>Run synthetic metaorders of size \(Q\) and fit \(I(Q)\)</td><td>Exponent near 0.5 (Chapter 5)</td></tr>
+        <tr><td>Impact decay</td><td>Mid path after a synthetic metaorder ends</td><td>Partial reversion toward about two-thirds of the peak (Chapter 6)</td></tr>
+        <tr><td>Volatility clustering</td><td>Autocorrelation of absolute returns</td><td>Positive and slowly decaying</td></tr>
+        <tr><td>Fill rate by queue position</td><td>P(fill within \(h\)) against position at entry</td><td>Matches queue-aware replay on held-out days</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="callout pitfall">
+    <p class="callout-title">Pitfall</p>
+    <p>Optimizing a policy inside a simulator finds the simulator's weaknesses before it finds the market's. A policy trained against touch replay learns to post everywhere because fills are free. A policy trained against a Poisson LOB model can learn that the next market order never depends on its own quotes. Before trusting a learned policy, look at <em>where</em> its advantage comes from. If the advantage disappears when you move one rung up the ladder, it was an artefact.</p>
+  </div>
+
+  <h3 id="ch14-rl">Reinforcement learning for execution</h3>
+  <p>Execution is a natural sequential decision problem, which is why it was one of the first financial applications of reinforcement learning (RL). The standard framing is a Markov decision process.</p>
+  <ul>
+    <li><strong>State</strong> \(s_t\): time remaining, inventory remaining, and market features such as spread, queue imbalance, recent order flow imbalance and volatility.</li>
+    <li><strong>Action</strong> \(a_t\): how much to trade in the next interval, at what aggressiveness (cross, join, improve, post deeper) and in what child size.</li>
+    <li><strong>Cost</strong> \(c_t\): the increment of implementation shortfall over the interval, optionally plus a risk penalty. With costs, the agent minimizes rather than maximizes.</li>
+  </ul>
+  <p>The optimal action-value function satisfies the Bellman equation</p>
+  \[ Q^*(s,a) \;=\; \E\big[\,c_t + \min_{a'} Q^*(s_{t+1},a') \,\big|\, s_t=s,\ a_t=a\,\big], \]
+  <p>and tabular Q-learning approximates it from sampled transitions \((s,a,c,s')\) with the update</p>
+  \[ Q(s,a) \;\leftarrow\; Q(s,a) + \alpha_n \Big( c + \min_{a'} Q(s',a') - Q(s,a) \Big), \]
+  <p>with a step size \(\alpha_n\) that decays with the visit count \(n\) of the pair \((s,a)\). <a class="cite" href="#ref-nevmyvaka2006">Nevmyvaka, Feng &amp; Kearns 2006</a> applied a dynamic-programming variant of this idea to historical NASDAQ order-book data, with elapsed time, remaining inventory and order-book variables as state, and reported large improvements over submit-and-leave limit-order strategies. <a class="cite" href="#ref-ning2021">Ning, Lin &amp; Jaimungal 2021</a> replaced the table with a double deep Q-network over richer order-book features. <a class="cite" href="#ref-hambly2023">Hambly, Xu &amp; Yang 2023</a> survey the field.</p>
+
+  <h4>A toy execution MDP you can train in the browser</h4>
+  <p>Figure 14.2 trains a Q-learner on a problem with a known answer. Sell \(X=12\) lots over \(N=8\) periods, at most 6 lots per period, with whatever remains forced out in the last period. Selling \(n\) lots costs \(\eta n^2\) in temporary impact, and holding \(x'\) lots after the trade costs a risk penalty \(\rho\,x'^2\). This is the discrete Almgren–Chriss objective of Chapter 7 with \(\rho=\lambda\sigma^2\tau\). The learner also sees zero-mean mark-to-market noise \(\sigma_r x'\xi\), \(\xi\sim N(0,1)\), standing in for the price moves that dominate realized P&amp;L. Because the expected costs are known, the exact optimal integer policy follows from dynamic programming:</p>
+  \[ V_t(x) \;=\; \min_{0\le n\le \min(x,6)} \Big[\eta n^2 + \rho\,(x-n)^2 + V_{t+1}(x-n)\Big], \qquad V_{N-1}(x)=\eta x^2 . \]
+  <p>The continuous Almgren–Chriss rule re-solved from state \((t,x)\) with \(m=N-t\) periods left sells \(x\,[1-\sinh(\kappa(m-1))/\sinh(\kappa m)]\), where \(\cosh\kappa = 1+\rho/(2\eta)\). This rule follows from the same first-order conditions as Chapter 7 and serves as the benchmark.</p>
+  <figure class="fig" id="fig-14-2">
+    <div class="controls" id="ctl-14-2"></div>
+    <div class="chart" id="chart-14-2"></div>
+    <figcaption><b>Figure 14.2</b> Tabular Q-learning against the exact policy. Simulated: \(X=12\), \(N=8\), \(\eta=1\), at most 6 lots per period, exploring starts (random period and inventory), ε-greedy exploration with ε = 0.2, step size \(1/n^{0.6}\), Q-values initialized at zero (optimistic for costs). Raise the reward noise or cut the training episodes and watch the learned policy drift away from the dynamic-programming optimum.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    var X = 12, N = 8, NMAX = 6, ETA = 1;
+    function solveDP(rho) {
+      var V = [], P = [], t, x, n;
+      for (t = 0; t < N; t++) { V.push(new Float64Array(X + 1)); P.push(new Int32Array(X + 1)); }
+      for (x = 0; x <= X; x++) { V[N - 1][x] = ETA * x * x; P[N - 1][x] = x; }
+      for (t = N - 2; t >= 0; t--) {
+        for (x = 0; x <= X; x++) {
+          var best = Infinity, bn = 0;
+          for (n = 0; n <= Math.min(x, NMAX); n++) {
+            var c = ETA * n * n + rho * (x - n) * (x - n) + V[t + 1][x - n];
+            if (c < best - 1e-12) { best = c; bn = n; }
+          }
+          V[t][x] = best; P[t][x] = bn;
+        }
+      }
+      return { V: V, P: P };
+    }
+    function acSell(rho, t, x) {
+      var m = N - t;
+      if (m <= 1) return x;
+      var k = Math.log(1 + rho / (2 * ETA) + Math.sqrt(Math.pow(1 + rho / (2 * ETA), 2) - 1));
+      return x - x * Math.sinh(k * (m - 1)) / Math.sinh(k * m);
+    }
+    function train(rho, noise, episodes, seed) {
+      var rng = MS.rng(seed), Q = [], C = [], t, x;
+      for (t = 0; t < N - 1; t++) {
+        Q.push([]); C.push([]);
+        for (x = 0; x <= X; x++) { Q[t].push(new Float64Array(NMAX + 1)); C[t].push(new Float64Array(NMAX + 1)); }
+      }
+      function greedy(tt, xx) {
+        var q = Q[tt][xx], m = Infinity, bn = 0;
+        for (var n = 0; n <= Math.min(xx, NMAX); n++) if (q[n] < m - 1e-12) { m = q[n]; bn = n; }
+        return bn;
+      }
+      function minQ(tt, xx) {
+        if (tt === N - 1) return ETA * xx * xx;
+        if (xx === 0) return 0;
+        return Q[tt][xx][greedy(tt, xx)];
+      }
+      for (var e = 0; e < episodes; e++) {
+        t = rng.int(N - 1); x = 1 + rng.int(X);
+        while (t < N - 1 && x > 0) {
+          var nmax = Math.min(x, NMAX);
+          var n = rng() < 0.2 ? rng.int(nmax + 1) : greedy(t, x);
+          var x2 = x - n;
+          var c = ETA * n * n + rho * x2 * x2 + noise * x2 * rng.normal();
+          var target = c + minQ(t + 1, x2);
+          var cnt = ++C[t][x][n];
+          Q[t][x][n] += (target - Q[t][x][n]) / Math.pow(cnt, 0.6);
+          t++; x = x2;
+        }
+      }
+      return greedy;
+    }
+    MS.interactive('#chart-14-2', '#ctl-14-2', [
+      { key: 'episodes', label: 'Training episodes', min: 200, max: 20000, value: 6000, log: true, fmt: function (v) { return MS.fmt.int(v); } },
+      { key: 'noise', label: 'Reward noise σr (per lot held)', min: 0, max: 4, step: 0.1, value: 1, fmt: function (v) { return v.toFixed(1); } },
+      { key: 'rho', label: 'Risk penalty ρ', min: 0.02, max: 0.6, step: 0.02, value: 0.16, fmt: function (v) { return v.toFixed(2); } },
+      { type: 'select', key: 'tb', label: 'Period shown', value: 2, options: [{ value: 0, label: 't = 0 (first period)' }, { value: 2, label: 't = 2' }, { value: 4, label: 't = 4' }, { value: 6, label: 't = 6 (second-last)' }] },
+      { type: 'button', key: 'seed', label: 'Retrain with a new seed' }
+    ], function (v) {
+      var dp = solveDP(v.rho);
+      var greedy = train(v.rho, v.noise, Math.round(v.episodes), 1400 + v.seed);
+      var agree = 0, total = 0, t, x;
+      for (t = 0; t < N - 1; t++) for (x = 1; x <= X; x++) { total++; if (greedy(t, x) === dp.P[t][x]) agree++; }
+      /* expected cost of the learned greedy policy from (0, X) */
+      var cost = 0; x = X;
+      for (t = 0; t < N - 1; t++) { var n = greedy(t, x); cost += ETA * n * n + v.rho * (x - n) * (x - n); x -= n; }
+      cost += ETA * x * x;
+      var xs = MS.range(X).map(function (i) { return i + 1; });
+      return {
+        height: 300,
+        x: { label: 'Inventory remaining at the start of the period (lots)', domain: [1, X], tickValues: [1, 2, 4, 6, 8, 10, 12] },
+        y: { label: 'Lots to sell this period', domain: [0, 8] },
+        series: [
+          { name: 'Q-learning (greedy)', data: xs.map(function (x) { return [x, greedy(v.tb, x)]; }), color: 1, markers: true },
+          { name: 'Exact optimum (DP)', data: xs.map(function (x) { return [x, dp.P[v.tb][x]]; }), color: 'ink', dash: true },
+          { name: 'Almgren–Chriss rule', data: xs.map(function (x) { return [x, acSell(v.rho, v.tb, x)]; }), color: 2 }
+        ],
+        readout: [
+          { label: 'States where learned = optimal', value: MS.fmt.pct(agree / total, 0) },
+          { label: 'Learned cost / optimal cost from (0, 12)', value: (cost / dp.V[0][X]).toFixed(3) + '×' }
+        ]
+      };
+    });
+  });
+  </script>
+  <p>Three lessons carry over to real systems. First, with no noise and enough episodes the learner recovers the optimal policy almost everywhere, and that policy is the rounded Almgren–Chriss rule. RL rediscovers the analytics when the analytics are right. Second, the reward noise is what makes learning expensive. In the figure the cost difference between adjacent actions is of order \(\eta\), while the mark-to-market noise has standard deviation \(\sigma_r x'\), several times larger for typical inventories. In a real market a five-minute interval on a stock with 2% daily volatility has a price standard deviation near \(200/\sqrt{78}\approx 23\) bps, while the impact difference between two adjacent actions may be 1 bps. Telling apart two actions whose expected costs differ by \(\delta\) under noise \(s\) takes roughly \(2(z_{\alpha/2}+z_\beta)^2 s^2/\delta^2\) samples, so with \(s/\delta = 23\) about \(2\times 2.8^2\times 23^2\approx 8{,}300\) samples per state–action pair. Third, the learned policy costs only slightly more than the optimum even where it disagrees, because the cost surface is flat near the optimum. Agreement in policy space overstates how much the mistakes matter.</p>
+  <div class="callout key">
+    <p class="callout-title">Key result</p>
+    <p>Subtract what you can compute. The realized price move \(x'\,\Delta m\) has zero mean under any policy that does not predict prices. Training on the model-implied expected cost, or on realized cost minus a market-return control variate, removes most of the reward variance without biasing the policy. This is the same variance-reduction idea as CUPED in Chapter 13.</p>
+  </div>
+  <div class="callout pitfall">
+    <p class="callout-title">Pitfall</p>
+    <ul>
+      <li><strong>Simulator exploitation:</strong> see the ladder above. RL is the most efficient tool ever built for finding simulator bugs.</li>
+      <li><strong>Non-stationarity:</strong> the market a policy trained on in 2024 is not the market it trades in 2026. Tick-size and fee changes (Chapter 15) alone can invalidate a placement policy.</li>
+      <li><strong>Small effective sample:</strong> a year of history contains about 250 independent days of market regime, however many events it holds. State features such as volatility regimes are visited only a handful of times.</li>
+      <li><strong>Look-ahead in features:</strong> daily volume, daily volatility or closing prices used as state at 10:00 leak the future. Use only values that were available at decision time.</li>
+    </ul>
+  </div>
+  <div class="callout eng">
+    <p class="callout-title">Engineering note: deploying a learned policy safely</p>
+    <ul>
+      <li><strong>Bound the deviation.</strong> Parameterize the learned policy as a residual on top of a trusted baseline, for example a trading rate within ±25% of the Almgren–Chriss schedule, or aggressiveness chosen from the baseline's allowed set. A bug then costs bounded basis points.</li>
+      <li><strong>Shadow mode.</strong> Run the policy on live data, log its actions next to the baseline's, and send nothing. Compare action distributions and simulated costs for weeks before routing a single order.</li>
+      <li><strong>Ramp traffic.</strong> Start with a small, randomized share of parent orders and grow it only after the A/B readout of Chapter 13 clears. Keep a kill switch that reverts to the baseline per symbol and globally.</li>
+      <li><strong>Log the state.</strong> Store the exact feature vector and model version with every action. Without it, post-trade attribution cannot separate a bad policy from bad inputs.</li>
+    </ul>
+  </div>
+
+  <h3 id="ch14-bandits">Bandits for tactic and venue selection</h3>
+  <p>Many execution choices are not sequential within an order. Examples are which of four posting offsets to use, which urgency preset suits a client flow, or which dark pool to try first. These are multi-armed bandit problems. Each order (or child order) pulls one arm and observes a noisy cost, and the goal is to minimize the <em>regret</em> against always pulling the best arm:</p>
+  \[ R_N \;=\; \sum_{t=1}^{N} \big(\mu_{a_t} - \mu^*\big), \]
+  <p>where \(\mu_a\) is the expected cost of arm \(a\) and \(\mu^*\) the lowest. A fixed uniform split (the classic A/B/n test) has regret linear in \(N\): it keeps paying the average gap forever. ε-greedy also has linear regret, at rate ε times the average gap, once it has found the best arm. Thompson sampling (<a class="cite" href="#ref-russo2018">Russo et al. 2018</a>) achieves regret that grows only logarithmically in \(N\) (<a class="cite" href="#ref-lattimore2020">Lattimore &amp; Szepesvári 2020</a>). With Gaussian costs of known noise \(\sigma\) and a prior \(N(m_0,s_0^2)\), arm \(k\) after \(n_k\) observations with sample mean \(\bar y_k\) has posterior</p>
+  \[ \mu_k \mid \text{data} \sim N\!\left(\frac{m_0/s_0^2 + n_k\bar y_k/\sigma^2}{1/s_0^2 + n_k/\sigma^2},\ \frac{1}{1/s_0^2 + n_k/\sigma^2}\right). \]
+  <p>Each round, draw one sample from every arm's posterior and pull the arm with the lowest draw. Arms that are clearly worse stop being drawn, and arms that are uncertain keep getting explored in proportion to the probability that they are best.</p>
+  <figure class="fig" id="fig-14-3">
+    <div class="controls" id="ctl-14-3"></div>
+    <div class="chart" id="chart-14-3"></div>
+    <figcaption><b>Figure 14.3</b> Cumulative regret of three allocation rules over 1,500 orders, averaged over 12 runs. Simulated: four arms whose expected costs exceed the best arm by 0, g, 2g and 3g bps; Gaussian per-order noise; Thompson prior \(N(0, 20^2)\); ε-greedy with ε = 0.1 after one pull per arm; uniform round-robin split. Raise the noise to parent-order levels and every rule degrades toward the uniform line.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    MS.interactive('#chart-14-3', '#ctl-14-3', [
+      { key: 'gap', label: 'Gap g to the next-best arm', min: 0.5, max: 10, step: 0.5, value: 2, fmt: function (v) { return v.toFixed(1) + ' bps'; } },
+      { key: 'noise', label: 'Noise per order (sd)', min: 2, max: 60, step: 1, value: 12, fmt: function (v) { return v.toFixed(0) + ' bps'; } },
+      { type: 'button', key: 'seed', label: 'New sample' }
+    ], function (v) {
+      var K = 4, N = 1500, R = 12, every = 15, M = N / every;
+      var mu = [0, v.gap, 2 * v.gap, 3 * v.gap];
+      var rng = MS.rng(1402 + 97 * v.seed), s0 = 20, sig = v.noise;
+      var reg = { ts: new Float64Array(M + 1), eps: new Float64Array(M + 1), uni: new Float64Array(M + 1) };
+      var bestShare = 0;
+      ['ts', 'eps', 'uni'].forEach(function (alg) {
+        for (var r = 0; r < R; r++) {
+          var cnt = [0, 0, 0, 0], sum = [0, 0, 0, 0], cum = 0;
+          for (var t = 0; t < N; t++) {
+            var a = 0, k;
+            if (alg === 'uni') a = t % K;
+            else if (alg === 'eps') {
+              if (t < K) a = t;
+              else if (rng() < 0.1) a = rng.int(K);
+              else { var bm = Infinity; for (k = 0; k < K; k++) { var m = sum[k] / cnt[k]; if (m < bm) { bm = m; a = k; } } }
+            } else {
+              var bd = Infinity;
+              for (k = 0; k < K; k++) {
+                var prec = 1 / (s0 * s0) + cnt[k] / (sig * sig);
+                var draw = (sum[k] / (sig * sig)) / prec + rng.normal() / Math.sqrt(prec);
+                if (draw < bd) { bd = draw; a = k; }
+              }
+              if (t >= N - 500 && a === 0) bestShare += 1 / (500 * R);
+            }
+            var y = mu[a] + sig * rng.normal();
+            cnt[a]++; sum[a] += y; cum += mu[a];
+            if ((t + 1) % every === 0) reg[alg][(t + 1) / every] += cum / R;
+          }
+        }
+      });
+      var line = function (arr) { return Array.prototype.map.call(arr, function (y, i) { return [i * every, y]; }); };
+      return {
+        height: 300,
+        x: { label: 'Orders allocated', domain: [0, N] },
+        y: { label: 'Cumulative regret (bps, summed over orders)' },
+        series: [
+          { name: 'Thompson sampling', data: line(reg.ts), color: 1, label: 'end' },
+          { name: 'ε-greedy (ε = 0.1)', data: line(reg.eps), color: 2, label: 'end' },
+          { name: 'Uniform A/B/n split', data: line(reg.uni), color: 'muted', dash: true, label: 'end' }
+        ],
+        readout: [
+          { label: 'Final regret: Thompson', value: reg.ts[M].toFixed(0) },
+          { label: 'ε-greedy', value: reg.eps[M].toFixed(0) },
+          { label: 'uniform', value: reg.uni[M].toFixed(0) },
+          { label: 'Thompson share on best arm, last 500', value: MS.fmt.pct(bestShare, 0) }
+        ]
+      };
+    });
+  });
+  </script>
+  <p>The noise slider carries the practical lesson. The number of samples needed to separate two arms scales as \((\sigma/\Delta)^2\). Parent-order implementation shortfall has a standard deviation of tens to hundreds of basis points, mostly price noise (Chapter 13), so a bandit that learns from parent IS with gaps of 1–2 bps barely beats a uniform split in any realistic horizon. Child-order rewards such as short-horizon markouts or fill-adjusted spread capture have noise of a few basis points, and bandits learn on them within hundreds of child orders. Choose the reward with the best signal-to-noise ratio that is still aligned with parent-level cost, and check the alignment with periodic parent-level A/B tests.</p>
+  <p>Three extensions matter in production:</p>
+  <ul>
+    <li><strong>Context.</strong> The best posting offset depends on spread, volatility and imbalance. Contextual bandits (linear Thompson sampling, LinUCB) condition the choice on such features.</li>
+    <li><strong>Non-stationarity.</strong> Venue quality drifts. Discounted or sliding-window posteriors keep exploring as old evidence ages.</li>
+    <li><strong>Censoring.</strong> In dark pools you observe only how much of <em>your</em> allocation filled, not how much liquidity was there. <a class="cite" href="#ref-ganchev2010">Ganchev et al. 2010</a> treat this as censored exploration (<a href="#ch11">Chapter 11</a>), and naive bandits that treat a fully filled allocation as the true liquidity systematically under-allocate to the best pools.</li>
+  </ul>
+
+  <h3 id="ch14-ml">Supervised models: fill probability and markouts</h3>
+  <p>The workhorse models inside a tactic layer are supervised: the probability that a passive child fills within \(h\) seconds, and the expected markout conditional on a fill (Chapter 10). Gradient-boosted trees (<a class="cite" href="#ref-friedman2001">Friedman 2001</a>) are the default because they handle heterogeneous, monotone-ish features (queue position, imbalance, spread in ticks, recent volatility, time of day) without much tuning. Three disciplines separate a useful model from a leaky one.</p>
+  <ol>
+    <li><strong>Purged, embargoed validation.</strong> A label such as "filled within 60 s" depends on data up to 60 s after the decision, so neighbouring samples share information. Random K-fold splits leak it. Use walk-forward splits, purge training samples whose label window overlaps the test period, and leave an embargo gap between the end of training and the start of the test fold (<a class="cite" href="#ref-lopezdeprado2018">López de Prado 2018</a>).</li>
+    <li><strong>Calibration, not only ranking.</strong> The tactic layer multiplies the probability by a payoff, so a model with good AUC but probabilities that are off by 10 points makes wrong decisions. Check reliability curves and the Brier score per regime (open, midday, close; large and small tick).</li>
+    <li><strong>Censoring.</strong> Orders your own logic cancelled before \(h\) have no label. Dropping them biases fill rates downward and toward easy states. Model time-to-fill with survival methods (<a href="#ch10">Chapter 10</a>), or restrict the training set to orders that were allowed to rest for the full horizon.</li>
+  </ol>
+  <pre data-label="Python"><code class="language-python">import numpy as np
+import pandas as pd
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.calibration import calibration_curve
+from sklearn.metrics import brier_score_loss
+
+def purged_walk_forward(ts: pd.Series, n_folds=5, label_horizon="60s", embargo="5min"):
+    """Yield (train_idx, test_idx). Train only on the past, drop rows whose
+    label window reaches into the test fold, and leave an embargo gap."""
+    t = ts.to_numpy(dtype="datetime64[ns]")
+    edges = np.quantile(t.astype("int64"), np.linspace(0, 1, n_folds + 1)).astype("datetime64[ns]")
+    h, emb = np.timedelta64(pd.Timedelta(label_horizon)), np.timedelta64(pd.Timedelta(embargo))
+    for k in range(1, n_folds):
+        lo, hi = edges[k], edges[k + 1]
+        test = (t >= lo) & (t < hi)
+        train = (t + h) < (lo - emb)
+        yield np.flatnonzero(train), np.flatnonzero(test)
+
+# one row per passive child order that was allowed to rest >= 60 s (avoids censoring)
+feats = ["queue_ahead_frac", "imbalance", "spread_ticks", "vol_1m_bps", "minutes_since_open"]
+X, y = orders[feats], orders["filled_60s"].astype(int)
+p = np.full(len(orders), np.nan)
+for tr, te in purged_walk_forward(orders["ts"]):
+    model = HistGradientBoostingClassifier(max_depth=4, learning_rate=0.05, max_iter=400)
+    model.fit(X.iloc[tr], y.iloc[tr])
+    p[te] = model.predict_proba(X.iloc[te])[:, 1]
+
+ok = ~np.isnan(p)
+frac_filled, mean_pred = calibration_curve(y[ok], p[ok], n_bins=10)
+print("Brier:", brier_score_loss(y[ok], p[ok]))
+print(pd.DataFrame({"predicted": mean_pred, "observed": frac_filled}).round(3))</code></pre>
+  <div class="callout pitfall">
+    <p class="callout-title">Pitfall</p>
+    <p>Try 200 feature sets, model variants and thresholds on the same history and the best one will look excellent by chance. <a class="cite" href="#ref-bailey2014">Bailey et al. 2014</a> show how quickly the probability of backtest overfitting grows with the number of trials. Record every configuration you evaluated, not just the winner. Hold out a final period that nobody looks at until a single candidate is chosen, and confirm the choice with a live A/B test.</p>
+  </div>
+
+  <div class="takeaways">
+    <h4>Takeaways</h4>
+    <ul>
+      <li>Replayed data never contains your orders. Touch replay overstates passive fills, replay without an impact overlay understates aggressive costs, and no replay shows how others react to you.</li>
+      <li>Climb the simulator ladder only as far as the question needs, and validate each simulator on stylized facts it was not fitted to.</li>
+      <li>RL works for execution when the reward variance is tamed and the policy is fenced in: train on expected or control-variate-adjusted costs, bound deviations from a trusted baseline, and deploy through shadow mode and ramped A/B tests.</li>
+      <li>Bandits beat fixed splits only when the reward is informative. Use low-noise child-level rewards that are aligned with parent cost, and handle context, drift and censoring explicitly.</li>
+      <li>Supervised fill and markout models need purged walk-forward validation, calibration checks and correct handling of orders your own logic cancelled.</li>
+    </ul>
+  </div>
+</section>

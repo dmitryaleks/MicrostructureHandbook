@@ -1,0 +1,16 @@
+{
+  "name": "execution-microstructure-handbook",
+  "version": "1.0.0",
+  "private": true,
+  "description": "HTML tutorial: market microstructure techniques for slippage optimization in execution algorithms",
+  "type": "module",
+  "scripts": {
+    "build": "node build/build.mjs",
+    "check": "node build/check.mjs"
+  },
+  "devDependencies": {
+    "highlight.js": "11.10.0",
+    "jsdom": "25.0.1",
+    "katex": "0.16.11"
+  }
+}

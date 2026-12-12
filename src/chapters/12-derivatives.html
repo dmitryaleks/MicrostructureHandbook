@@ -1,0 +1,310 @@
+<section class="chapter" id="ch12" data-num="12" data-short="Derivatives: futures and options">
+  <header class="ch-head">
+    <p class="eyebrow"><span class="ch-num">Chapter 12</span><span>Derivatives</span></p>
+    <h2>Derivatives: futures and options</h2>
+    <p class="lede">The equity toolkit carries over to derivatives, but three things change the arithmetic of slippage. Futures are often large-tick instruments, where the queue matters more than the spread. Prices live in several linked books at once: outrights, calendar spreads and implied orders. Options have no single "price" to slip against: their fair value is a function of another instrument and of a volatility surface, and their quotes lag both. This chapter shows how to measure and reduce execution cost when the unit of account is ticks, vol points and delta.</p>
+  </header>
+
+  <h3 id="ch12-different">What changes for derivatives</h3>
+  <p>Four structural differences drive everything in this chapter.</p>
+  <ul>
+    <li><strong>Tick size relative to the spread.</strong> Many liquid futures trade with a one-tick spread almost all the time. The cost of crossing is fixed at half a tick, and the interesting decision is where you stand in the queue. <a href="#ch02">Chapter 2</a> introduced the large-tick/small-tick distinction and <a href="#ch10">Chapter 10</a> the economics of queue position. Here they become the main event.</li>
+    <li><strong>Linked books.</strong> The same economic exposure can be traded as an outright, as a calendar spread, or through implied orders that the exchange synthesizes from the other books. Liquidity you cannot see in one book may be available in another.</li>
+    <li><strong>Fair value comes from elsewhere.</strong> An option's fair value is a model output computed from the underlying price, a volatility surface and rates. Slippage must be measured against that model value at the moment of the trade. The quote midpoint is a poor proxy.</li>
+    <li><strong>Hedging is part of execution.</strong> An options position generates a stream of delta trades in the underlying. The cost of that hedge stream belongs in the cost of the options trade, and it can be optimized.</li>
+  </ul>
+
+  <h3 id="ch12-large-tick">Large-tick futures: the queue is the market</h3>
+  <p>Take an equity-index future trading near 5,000 with a 0.25-point tick. One tick is 0.5 bps of price, so a market order pays a quarter of a basis point in half-spread. In basis points that looks trivially cheap. It is a misleading unit. The best bid and ask queues in such a contract can hold thousands of lots, the price moves only when one of those queues is exhausted, and the half-spread is the whole of the short-term price uncertainty. Measure futures slippage in <strong>ticks</strong> and convert to money with the contract multiplier. For a parent order of \(X\) contracts with multiplier \(M\), tick size \(\theta\), benchmark \(p_0\) and average fill \(\bar p\):</p>
+  \[ \text{slippage}_{\text{ticks}} = d\,\frac{\bar p - p_0}{\theta}, \qquad \text{slippage}_{\$} = d\,(\bar p - p_0)\,M\,X, \qquad \text{slippage}_{\text{bps}} = d\,\frac{\bar p - p_0}{p_0}\times 10^4 . \]
+  <p>Ticks make costs comparable across contracts with very different price levels, and they make the half-spread visible as exactly \(0.5\).</p>
+  <p>The economics of a passive order in a large-tick book reduce to one number. Suppose you rest a buy at the best bid \(b\), with the mid at \(m=b+\theta/2\). If you are filled and the bid queue survives, the mid stays at \(m\) and you are half a tick ahead. If you are filled because the whole bid queue is being consumed, the bid drops to \(b-\theta\), the new mid is \(b-\theta/2\), and you are half a tick behind. Let \(\pi\) be the probability, conditional on your fill, that the level is wiped out shortly afterwards. Marked to the mid a short horizon after the fill, the expected cost of a filled passive buy is</p>
+  <div class="keyeq">
+    <p class="callout-title">Key equation</p>
+    \[ \E[\text{cost} \mid \text{filled}] \;\approx\; \pi\cdot\tfrac12 \;-\; (1-\pi)\cdot\tfrac12 \;=\; \pi - \tfrac12 \quad \text{ticks}. \tag{12.1} \]
+  </div>
+  <p>An aggressive buy costs about \(+\tfrac12\) tick plus any impact. The passive order therefore wins whenever \(\pi\lt 1\), before counting the cost of not being filled. The value of \(\pi\) depends sharply on queue position. At the front of the queue you are filled by ordinary order flow, \(\pi\) is small and you earn close to half a tick. At the back you are filled only as the level is being swept away, \(\pi\) approaches 1, and you pay close to half a tick, the same as crossing, after having waited. This is the mechanism behind queue-position valuation (<a class="cite" href="#ref-moallemi2016">Moallemi &amp; Yuan 2016</a>) and behind the implicit-spread view of large-tick assets (<a class="cite" href="#ref-dayri2015">Dayri &amp; Rosenbaum 2015</a>). In practice you estimate \(\pi\) as a function of queue position, queue size and the opposite queue size from your own fills, using the markout machinery of <a href="#ch04">Chapter 4</a>.</p>
+  <p>Large ticks do not change the metaorder picture. <a class="cite" href="#ref-toth2011">Tóth et al. 2011</a> established the square-root law on a large sample of metaorders executed in futures markets, so the impact models of <a href="#ch05">Chapter 5</a> and the schedules of <a href="#ch07">Chapter 7</a> apply with \(\sigma\) and \(V\) measured for the contract. What changes is the child-order layer: the scheduler decides how many lots per interval, and the tactic layer spends most of its intelligence on joining queues early, holding priority and avoiding fills at the back of a collapsing level.</p>
+
+  <h3 id="ch12-matching">FIFO, pro-rata and the incentive to over-quote</h3>
+  <p>Equity venues almost universally match by price, then time. Futures and options exchanges use a wider family of allocation rules: strict FIFO, pro-rata, and hybrids that give priority to the first order at a new price level, allocate part of each incoming order by time and part by size, or impose minimum allocation sizes (<a class="cite" href="#ref-cme">CME Group</a>). The rule is set per product. Your tactic logic must read it from configuration and never assume it.</p>
+  <p>Under pure FIFO, a resting order with \(A\) lots ahead of it is filled only after those lots trade or cancel. With aggressive volume arriving at rate \(\mu\) lots per second and no cancellations, the expected wait is \(A/\mu\). Under pure pro-rata, an incoming aggressive order of size \(m\) that does not exhaust the level is split across all resting orders in proportion to their size. A resting order of size \(q_i\) at a level holding \(Q\) lots in total receives</p>
+  \[ a_i \;\approx\; m\,\frac{q_i}{Q}, \qquad \E[\text{fill rate}_i] \;\approx\; \mu\,\frac{q_i}{Q}. \]
+  <p>Time priority is worthless and size is everything, which creates a perverse incentive. Suppose you want 10 lots filled from a typical 100-lot aggressive order, at a level where others rest 1,000 lots. You need \(q\) with \(100\,q/(1000+q)=10\), so \(q\approx 111\) lots: eleven times what you want. If a 1,000-lot sweep arrives instead, the same order receives \(1000\times111/1111 \approx 100\) lots, ten times your target. Over-quoting raises expected fills and the variance of fills together.</p>
+  <div class="callout pitfall">
+    <p class="callout-title">Pitfall</p>
+    <p>Fill-probability and queue-position models trained on FIFO books are wrong for pro-rata books, and vice versa. In a pro-rata product the useful state variables are your share of displayed size and the distribution of incoming aggressor sizes. Queue position barely matters. Order sizing in a pro-rata book must be capped by the maximum fill you can absorb, because a single sweep can fill the whole displayed size. Your schedule's participation cap does not protect you there.</p>
+  </div>
+
+  <h3 id="ch12-spreads-rolls">Calendar spreads, implied liquidity and the roll</h3>
+  <p>Futures exchanges list calendar spreads as instruments in their own right: buy one expiry and sell another in a single order, quoted as a price difference. The matching engine also links the spread book to the outright books through <strong>implied orders</strong>. In implied-in pricing, resting outright orders in both legs imply a bid or offer in the spread book. In implied-out pricing, a resting spread order combined with a resting outright in one leg implies an order in the other outright. Implied quantities appear in market data, usually flagged as such, and they can vanish whenever any of their source orders changes. An execution algorithm that reads only the outright book misses liquidity that is available through the spread. One that treats implied size as firm will overestimate what it can trade.</p>
+  <p>The calendar spread is the natural instrument for the <strong>roll</strong>. A position in an expiring contract must be moved to the next expiry before the last trading day or the delivery period. Liquidity migrates from the front contract to the next over a window of several days, and spread volume peaks inside that window.</p>
+  <figure class="fig" id="fig-12-1">
+    <div class="chart" id="chart-12-1"></div>
+    <figcaption><b>Figure 12.1</b> Liquidity migration during a roll. Illustrative: the front contract's share of outright volume follows a logistic decay centred just before the roll date (scale 1.4 days), and calendar-spread volume, as a percentage of outright volume, peaks two days before the roll date. Noise is Gaussian with seed 1201. Real roll profiles are product-specific and should be estimated from your own market data.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    var r = MS.rng(1201), front = [], next = [], spread = [];
+    for (var d = -10; d <= 5; d++) {
+      var f = MS.clamp(1 / (1 + Math.exp((d + 0.5) / 1.4)) + 0.025 * r.normal(), 0.01, 0.99);
+      front.push([d, 100 * f]);
+      next.push([d, 100 * (1 - f)]);
+      spread.push([d, Math.max(2, 8 + 34 * Math.exp(-Math.pow(d + 2, 2) / (2 * 2.2 * 2.2)) + 2 * r.normal())]);
+    }
+    var fmtDay = function (d) { return d > 0 ? '+' + d : d < 0 ? '−' + Math.abs(d) : '0'; };
+    MS.chart('#chart-12-1', {
+      height: 300,
+      x: { label: 'Trading days relative to roll date', tickValues: [-10, -8, -6, -4, -2, 0, 2, 4], format: fmtDay, tooltipFormat: fmtDay },
+      y: { label: '% of volume', domain: [0, 100] },
+      series: [
+        { name: 'Front contract, share of outright volume', data: front, color: 1, markers: true },
+        { name: 'Next contract, share of outright volume', data: next, color: 2, markers: true },
+        { name: 'Calendar spread volume, % of outright volume', data: spread, color: 3, markers: true }
+      ],
+      annotations: [{ type: 'region', x0: -6, x1: 1, label: 'roll window' }, { type: 'vline', x: 0, label: 'roll date' }],
+      readout: []
+    });
+  });
+  </script>
+  <p>There are two ways to roll, and the choice is a cost-versus-risk decision of the same kind as in <a href="#ch00">Chapter 0</a>:</p>
+  <ul>
+    <li><strong>Trade the calendar spread.</strong> One order and one price, with no exposure to the outright level while you work it. The spread's own volatility is small, because both legs move together. Slippage is measured in spread ticks against the spread mid, or against a carry-model fair value \(F_{\text{next}}-F_{\text{front}}\) with \(F = S\,e^{(r-q)(T-t)}\).</li>
+    <li><strong>Leg it.</strong> Execute the two outrights separately and hope to capture a better combined price from deeper outright books. While one leg is done and the other is not, you hold an outright position. For an index future at 5,000 with 1% daily volatility, one minute of legging exposure has a standard deviation of \(5000\times 0.01/\sqrt{390}\approx 2.5\) points, about 10 ticks. Paying one tick in the spread book is usually the better trade.</li>
+  </ul>
+  <p>Roll flow is predictable: the same funds roll at the same time every cycle. Concentrated one-sided demand moves the calendar spread, so rolling early, late or in pieces through the window is itself a scheduling problem. Treat the roll window as a horizon \(T\) and the spread as the instrument, and apply the schedulers of <a href="#ch08">Chapter 8</a>.</p>
+
+  <h3 id="ch12-settlement">Settlement windows and trade-at-settlement</h3>
+  <p>A futures daily settlement price is typically computed from trading during a short window near the close, and the exact method varies by product. For a portfolio benchmarked to settlement, this window plays the role the closing auction plays in equities (<a href="#ch08">Chapter 8</a>). Some products also offer <strong>trade-at-settlement</strong> (TAS) orders. These execute during the day at the not-yet-known settlement price plus or minus a small number of ticks chosen at entry. TAS converts benchmark risk into a known differential. Slippage against settlement is the TAS offset, fixed in advance. The other side of the trade does not disappear, though. A liquidity provider who sells you TAS and hedges in the settlement window carries your demand into the settlement price itself, so heavy one-sided TAS interest can still show up as impact on the benchmark. Measure TAS executions against settlement, and separately monitor how settlement prices behave on days with large TAS imbalance.</p>
+
+  <h3 id="ch12-options-slippage">Options: measure against fair value, in vol points</h3>
+  <p>An option quoted 2.40 / 2.50 has a quoted spread of 4% of its midpoint. Measured in basis points of premium, every option trade looks expensive, and costs are incomparable across strikes and expiries whose premiums differ by orders of magnitude. The natural unit is the <strong>vol point</strong>. Let \(\mathcal V\) be the option's vega per vol point, meaning its price change for a 1-point (0.01) change in implied volatility. Let \(\text{theo}_t\) be the model value computed from the underlying price and the volatility surface at the time of the trade. Then</p>
+  <div class="keyeq">
+    <p class="callout-title">Key equation</p>
+    \[ \text{slippage}_{\text{vol}} \;=\; d\,\frac{p - \text{theo}_t}{\mathcal V}. \tag{12.2} \]
+  </div>
+  <p>Theo must use an underlying price and a surface snapshot taken <em>at the same timestamp</em> as the trade. A good underlying input is the mid or, better, the micro-price of <a href="#ch09">Chapter 9</a>, because option fair value responds to the underlying faster than option quotes do. Against an arrival benchmark, the total cost splits cleanly into a market move and an execution edge:</p>
+  \[ d\,(p - \text{theo}_0) \;=\; \underbrace{d\,(\text{theo}_t - \text{theo}_0)}_{\text{market move: } d\,(\Delta\,\delta S \,+\, \mathcal V\,\delta\sigma_{\text{pts}} \,+\, \Theta\,\delta t\, +\,\dots)} \;+\; \underbrace{d\,(p - \text{theo}_t)}_{\text{execution edge}} . \]
+  <p>A worked example: a call is quoted 2.40 / 2.50, theo is 2.46 and \(\mathcal V = 0.12\). Buying at 2.50 costs 0.05 against the quote midpoint (0.42 vol points) and 0.04 against theo (0.33 vol points). If the underlying has just ticked up and theo is now 2.49, the same fill costs only 0.01 against theo, or 0.08 vol points. The quote midpoint did not move, so a quote-based measure would still report 0.42.</p>
+  <p>Size is also better expressed in vega than in contracts. Option market makers manage risk in vega and gamma, so the impact of an options order depends on how much vega it asks the market to absorb relative to what it normally absorbs. Order-flow pressure on option prices is well documented. End-user demand moves implied volatility (<a class="cite" href="#ref-garleanu2009">Gârleanu, Pedersen &amp; Poteshman 2009</a>). Order imbalance predicts option returns because market makers must be paid for inventory risk (<a class="cite" href="#ref-muravyev2016">Muravyev 2016</a>). A practical impact model for options regresses vol-point slippage on vega traded, normalized by the typical daily vega traded in that underlying and maturity bucket, with the same estimation discipline as <a href="#ch05">Chapter 5</a>.</p>
+
+  <h3 id="ch12-stale">Stale quotes and why quoted spreads overstate option costs</h3>
+  <p>Option quotes update after the underlying moves, with a lag that depends on the market maker and on the number of series being quoted. Between updates, fair value drifts inside the quoted spread. A trader who computes fair value continuously can wait for the moments when the stale ask is close to, or below, fair value and buy then. <a class="cite" href="#ref-muravyev2020">Muravyev &amp; Pearson 2020</a> show that this timing is pervasive: measured against fair value inferred from the underlying, the cost of liquidity-taking option trades is far below what conventional effective-spread measures based on the quote midpoint suggest. For an execution engineer the lesson has two sides. Measurement must be theo-referenced, or you will badly misjudge your own costs. And timing aggressive option orders on underlying moves is one of the cheapest cost reductions available.</p>
+  <figure class="fig" id="fig-12-2">
+    <div class="controls" id="ctl-12-2"></div>
+    <div class="chart" id="chart-12-2"></div>
+    <figcaption><b>Figure 12.2</b> Slippage of 500 simulated option trades, measured against the quote midpoint and against fair value. Simulated: underlying with 2% daily volatility and 1-second steps; option theo = 2.00 + 0.5 × (S − 100); vega 0.10 per vol point. Quotes are centred on theo as of the staleness lag, with half-width uniform in [0.015, 0.03]. Timed traders take liquidity within 60 seconds of arrival at the first moment the cost against fair value falls below half the quoted half-spread. Seeds 1202 and 77. With no staleness both measures agree. With staleness, timed trading cuts the true cost while the conventional measure does not change.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    var L0 = 20000, r0 = MS.rng(1202), theo = new Float64Array(L0), S = 100;
+    var D = 0.5, sdS = 100 * 0.02 / Math.sqrt(23400), vega = 0.10;
+    for (var t = 0; t < L0; t++) { theo[t] = 2.0 + D * (S - 100); S += sdS * r0.normal(); }
+    function sim(lag, timed) {
+      var r = MS.rng(77), naive = [], fair = [];
+      for (var k = 0; k < 500; k++) {
+        var t0 = 200 + r.int(L0 - 400), d = r() < 0.5 ? 1 : -1, h = 0.015 + 0.015 * r(), c = 0.5 * h, tt = t0;
+        if (timed) {
+          for (var u = t0; u < t0 + 60; u++) {
+            tt = u;
+            var qu = theo[Math.max(0, u - lag)];
+            if (d * (qu + d * h - theo[u]) < c) break;
+          }
+        }
+        var q = theo[Math.max(0, tt - lag)], p = q + d * h;
+        naive.push(d * (p - q) / vega);
+        fair.push(d * (p - theo[tt]) / vega);
+      }
+      return { naive: naive, fair: fair };
+    }
+    MS.interactive('#chart-12-2', '#ctl-12-2', [
+      { key: 'lag', label: 'Quote staleness', min: 0, max: 20, step: 1, value: 5, fmt: function (v) { return v.toFixed(0) + ' s'; } },
+      { type: 'toggle', key: 'timed', label: 'Traders time entries using fair value', value: true }
+    ], function (v) {
+      var res = sim(Math.round(v.lag), v.timed), dom = [-0.8, 1.2];
+      var hn = MS.hist(res.naive, { bins: 40, domain: dom }), hf = MS.hist(res.fair, { bins: 40, domain: dom }), w = hn.binWidth;
+      var mn = MS.mean(res.naive), mf = MS.mean(res.fair);
+      return {
+        height: 300,
+        x: { label: 'Slippage per trade (vol points, positive = cost)', domain: dom, tooltipFormat: function (x) { return x.toFixed(2) + ' vol pts'; } },
+        y: { label: 'Trades' },
+        series: [
+          { name: 'Against quote midpoint (conventional)', type: 'bar', barWidth: w / 2, color: 2, data: hn.map(function (p) { return [p[0] - w / 4, p[1]]; }) },
+          { name: 'Against fair value (theo)', type: 'bar', barWidth: w / 2, color: 1, data: hf.map(function (p) { return [p[0] + w / 4, p[1]]; }) }
+        ],
+        annotations: [{ type: 'vline', x: 0 }],
+        readout: [
+          { label: 'Mean vs quote mid', value: mn.toFixed(3) + ' vol pts' },
+          { label: 'Mean vs theo', value: mf.toFixed(3) + ' vol pts' },
+          { label: 'Conventional / true', value: mf > 0.005 ? (mn / mf).toFixed(1) + '×' : 'n/a' }
+        ]
+      };
+    });
+  });
+  </script>
+  <p>At five seconds of staleness, the timed traders pay about 0.055 vol points against fair value while the conventional measure reports about 0.22, a fourfold overstatement. Untimed traders pay the full quoted half-spread on average, plus a wider dispersion, because they buy stale asks as often above fair value as below it. Two practical consequences follow. First, a TCA report that uses the quote midpoint cannot tell a timing-aware options algorithm from a naive one. Second, if you are on the other side, providing liquidity with stale quotes, the same arithmetic is your adverse selection.</p>
+  <div class="callout eng">
+    <p class="callout-title">Engineering note</p>
+    <p>Theo-referenced TCA is only as good as the snapshot that feeds it. For every option fill, log the following:</p>
+    <ul>
+      <li>The underlying price used, its source and its timestamp.</li>
+      <li>The surface version or identifier and its build time.</li>
+      <li>The model inputs: rates, dividends or borrow, and time to expiry in the day-count convention your pricer uses.</li>
+      <li>The resulting theo, delta and vega.</li>
+    </ul>
+    <p>Recompute post-trade with the same code path as the live pricer, so live and post-trade numbers agree to the cent. When the underlying is itself a future, take theo from the future's micro-price, not from a cash index that is published with a lag. For American-style or dividend-sensitive options, a Black–Scholes vega is a fine normalizer, but theo must come from the production model.</p>
+  </div>
+  <pre data-label="Python"><code class="language-python">import numpy as np
+import pandas as pd
+from scipy.stats import norm
+
+def bs_theo_vega(S, K, T, vol, is_call, r=0.0, q=0.0):
+    """Black-Scholes value and vega per vol point (vectorised). Used here as the normaliser;
+    in production take theo from the live pricer and keep this only for vega."""
+    sqT = np.sqrt(T)
+    d1 = (np.log(S / K) + (r - q + 0.5 * vol**2) * T) / (vol * sqT)
+    d2 = d1 - vol * sqT
+    dq, dr = np.exp(-q * T), np.exp(-r * T)
+    call = S * dq * norm.cdf(d1) - K * dr * norm.cdf(d2)
+    put = call - S * dq + K * dr                       # put-call parity
+    vega_pt = S * dq * norm.pdf(d1) * sqT / 100.0      # price change per 1 vol point
+    return np.where(is_call, call, put), vega_pt
+
+def option_slippage(fills, und, surface):
+    """fills:   ts, side (+1/-1), px, qty, multiplier, expiry, K, is_call, opt_bid, opt_ask
+       und:     ts, micro (underlying micro-price or mid)
+       surface: ts, expiry, K, iv   (one row per strike/expiry per surface build)"""
+    f = pd.merge_asof(fills.sort_values("ts"), und.sort_values("ts"), on="ts", direction="backward")
+    f = pd.merge_asof(f.sort_values("ts"), surface.sort_values("ts"),
+                      on="ts", by=["expiry", "K"], direction="backward")
+    T = (f["expiry"] - f["ts"]).dt.total_seconds() / (365.0 * 86400.0)
+    theo, vega = bs_theo_vega(f["micro"], f["K"], T, f["iv"], f["is_call"])
+    f["slip_vol_theo"] = f["side"] * (f["px"] - theo) / vega
+    f["slip_vol_quote"] = f["side"] * (f["px"] - 0.5 * (f["opt_bid"] + f["opt_ask"])) / vega
+    f["vega_traded"] = vega * f["qty"] * f["multiplier"]
+    return f
+
+# Vega-weighted cost per bucket: the number to optimise
+# f.groupby("bucket").apply(lambda g: np.average(g.slip_vol_theo, weights=g.vega_traded))</code></pre>
+
+  <h3 id="ch12-hedging">Delta hedging with costs: Leland and the no-trade band</h3>
+  <p>An options book generates a continuous demand for delta. Hedging it perfectly means trading the underlying continuously, which with any transaction cost is infinitely expensive. Hedging rarely leaves you exposed to the underlying. This is the same cost-versus-risk trade-off as a schedule, applied to a moving target.</p>
+  <h4>Leland's volatility adjustment</h4>
+  <p>Hedge at fixed intervals \(\delta t\), paying a one-way proportional cost \(k/2\) on every trade, so that \(k\) is the round-trip cost. Over one interval the delta changes by about \(\Gamma\,\delta S\), and \(\E|\delta S| = S\sigma\sqrt{\delta t}\sqrt{2/\pi}\) for a Gaussian move. The expected cost per unit time is therefore</p>
+  \[ \frac{k}{2}\,S\,\frac{\E|\Gamma\,\delta S|}{\delta t} \;=\; \frac{k}{2}\,S^2\,\Gamma\,\sigma\sqrt{\frac{2}{\pi}}\,\frac{1}{\sqrt{\delta t}} . \]
+  <p>Adding this to the \(\tfrac12\sigma^2 S^2\Gamma\) term of the Black–Scholes equation gives \(\tfrac12 S^2\Gamma\,\hat\sigma^2\) with</p>
+  \[ \hat\sigma^2 \;=\; \sigma^2\,(1+\mathrm{Le}), \qquad \mathrm{Le} \;=\; \sqrt{\frac{2}{\pi}}\,\frac{k}{\sigma\sqrt{\delta t}} , \]
+  <p>which is <a class="cite" href="#ref-leland1985">Leland's (1985)</a> result for a hedger who is short the option. A long-option hedger uses \(1-\mathrm{Le}\). With \(\sigma = 20\%\), a round-trip cost \(k = 0.2\%\) and daily rebalancing (\(\delta t = 1/252\)), \(\mathrm{Le}\approx 0.127\) and \(\hat\sigma\approx 21.2\%\). Daily hedging costs about 1.2 vol points on the option. Halving the hedging interval raises \(\mathrm{Le}\) by a factor of \(\sqrt2\), because cost grows as \(1/\sqrt{\delta t}\) while hedging error variance shrinks only as \(\delta t\).</p>
+  <h4>The no-trade band</h4>
+  <p>Fixed-interval hedging is not optimal. It trades when delta has barely moved and waits when it has moved a lot. Utility-based analysis with proportional costs yields a <strong>no-trade band</strong> around the Black–Scholes delta. Do nothing while the held hedge is inside the band. When it exits, trade back to the nearest edge of the band, not to the centre. <a class="cite" href="#ref-whalley1997">Whalley &amp; Wilmott 1997</a> derive the band asymptotically for small costs, with exponential utility of risk aversion \(\gamma\) and one-way proportional cost \(\kappa\):</p>
+  \[ \big|\,\Delta_{\text{held}} - \Delta_{\text{BS}}\,\big| \;\le\; H, \qquad H \;=\; \left(\frac{3\,e^{-r(T-t)}\,\kappa\,S\,\Gamma^2}{2\,\gamma}\right)^{1/3}. \]
+  <p>Two properties matter more than the constant. The band scales with the cube root of the cost: halving \(\kappa\) narrows it by only \(1-2^{-1/3}\approx 21\%\). And it widens with \(\Gamma^{2/3}\), so it is widest near the money close to expiry, exactly where a fixed-interval hedger trades most.</p>
+  <figure class="fig" id="fig-12-3">
+    <div class="controls" id="ctl-12-3"></div>
+    <div class="chart" id="chart-12-3a"></div>
+    <div class="chart" id="chart-12-3b"></div>
+    <figcaption><b>Figure 12.3</b> Hedging a short at-the-money call: cost against risk. Simulated: GBM with \(S_0=K=100\), \(\sigma=20\%\), three months to expiry, \(r=0\), 63 daily steps and 300 paths (seed 1213). The same paths are used for every strategy. The top panel plots each strategy's mean hedging cost against the standard deviation of hedge error (premium − payoff + hedge P&amp;L), both in bps of \(S_0\). Band strategies trade back to the nearest band edge, and fixed-interval strategies rebalance fully every 1, 2, 3, 5, 10 or 21 days. Costs exclude the initial hedge, which is common to all strategies. The bottom panel shows path 1's Black–Scholes delta, the band, and the hedge actually held.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    var S0 = 100, K = 100, sig = 0.2, Tyr = 0.25, N = 63, dt = Tyr / N, P = 300;
+    var rng = MS.rng(1213), Z = new Float64Array(P * N);
+    for (var i = 0; i < P * N; i++) Z[i] = rng.normal();
+    function d1f(S, tau) { return (Math.log(S / K) + 0.5 * sig * sig * tau) / (sig * Math.sqrt(tau)); }
+    function delta(S, tau) { return tau <= 1e-12 ? (S > K ? 1 : 0) : MS.normcdf(d1f(S, tau)); }
+    function callPx(S, tau) { var a = d1f(S, tau); return S * MS.normcdf(a) - K * MS.normcdf(a - sig * Math.sqrt(tau)); }
+    var C0 = callPx(S0, Tyr), D0 = delta(S0, Tyr);
+    /* kind: 'band' (param = half-width h) or 'time' (param = rebalance every m days) */
+    function run(kind, param, keepPath) {
+      var err = [], turn = [], ntr = [], path = null;
+      for (var p = 0; p < P; p++) {
+        var S = S0, held = D0, pnl = 0, to = 0, nt = 0;
+        if (keepPath && p === 0) path = { bs: [[0, D0]], held: [[0, D0]], lo: [[0, D0 - param, D0 + param]] };
+        for (var j = 0; j < N; j++) {
+          var Sn = S * Math.exp(-0.5 * sig * sig * dt + sig * Math.sqrt(dt) * Z[p * N + j]);
+          pnl += held * (Sn - S); S = Sn;
+          if (j < N - 1) {
+            var tg = delta(S, Tyr - (j + 1) * dt), nh = held;
+            if (kind === 'band') { if (Math.abs(held - tg) > param) nh = tg + (held > tg ? param : -param); }
+            else if ((j + 1) % param === 0) nh = tg;
+            if (nh !== held) { to += S * Math.abs(nh - held); nt++; held = nh; }
+            if (path && p === 0) { path.bs.push([j + 1, tg]); path.held.push([j + 1, held]); path.lo.push([j + 1, tg - param, tg + param]); }
+          }
+        }
+        err.push((C0 - Math.max(S - K, 0) + pnl) / S0 * 1e4);
+        turn.push(to / S0 * 1e4);
+        ntr.push(nt);
+      }
+      return { sd: MS.std(err), turn: MS.mean(turn), nt: MS.mean(ntr), path: path };
+    }
+    var bandGrid = [0, 0.01, 0.02, 0.03, 0.05, 0.075, 0.1, 0.15, 0.2].map(function (h) { var o = run('band', h); o.h = h; return o; });
+    var timeGrid = [1, 2, 3, 5, 10, 21].map(function (m) { var o = run('time', m); o.m = m; return o; });
+    var frontier = null, pathChart = null;
+    MS.controls('#ctl-12-3', [
+      { key: 'h', label: 'Band half-width h (delta)', min: 0, max: 0.2, step: 0.005, value: 0.05, fmt: function (v) { return v.toFixed(3); } },
+      { key: 'k', label: 'One-way cost κ (bps of notional)', min: 1, max: 25, step: 1, value: 5, fmt: function (v) { return v.toFixed(0) + ' bps'; } }
+    ], function (v) {
+      var kf = v.k * 1e-4, sel = run('band', v.h, true);
+      var bandPts = bandGrid.map(function (o) { return [kf * o.turn, o.sd]; }).sort(function (a, b) { return a[0] - b[0]; });
+      var timePts = timeGrid.map(function (o) { return [kf * o.turn, o.sd]; }).sort(function (a, b) { return a[0] - b[0]; });
+      var fSpec = {
+        height: 300,
+        x: { label: 'Mean hedging cost (bps of S₀)', zero: true },
+        y: { label: 'Hedge-error sd (bps of S₀)', zero: true },
+        series: [
+          { name: 'No-trade band, h = 0 to 0.2', data: bandPts, color: 1, markers: true },
+          { name: 'Fixed interval, every 1 to 21 days', data: timePts, color: 2, markers: true }
+        ],
+        annotations: [{ type: 'point', x: kf * sel.turn, y: sel.sd, label: 'h = ' + v.h.toFixed(3), color: 'ink' }],
+        readout: [
+          { label: 'Mean cost', value: (kf * sel.turn).toFixed(2) + ' bps' },
+          { label: 'Hedge-error sd', value: sel.sd.toFixed(1) + ' bps' },
+          { label: 'Trades per path', value: sel.nt.toFixed(1) },
+          { label: 'Premium', value: (C0 / S0 * 1e4).toFixed(0) + ' bps' }
+        ]
+      };
+      var pSpec = {
+        height: 240,
+        x: { label: 'Trading day', domain: [0, N - 1] },
+        y: { label: 'Delta (shares per option)', domain: [0, 1] },
+        series: [
+          { name: 'Band', type: 'band', data: sel.path.lo, color: 1 },
+          { name: 'Black–Scholes delta', data: sel.path.bs, color: 'ink', dash: true },
+          { name: 'Hedge held', type: 'step', data: sel.path.held, color: 1 }
+        ]
+      };
+      if (!frontier) { frontier = MS.chart('#chart-12-3a', fSpec); pathChart = MS.chart('#chart-12-3b', pSpec); }
+      else { frontier.update(fSpec); pathChart.update(pSpec); }
+    });
+  });
+  </script>
+  <p>The simulation makes the case for bands concrete. With a 5 bps one-way cost, daily rebalancing costs about 12 bps of the underlying notional for a hedge-error standard deviation of about 42 bps. At roughly 5.5 bps of cost, a band of half-width 0.05 delivers a standard deviation of about 63 bps, while rebalancing every five days delivers about 91 bps. For the same money the band buys roughly 30% less risk, because it trades only when the position is materially off target. The premium being hedged is about 400 bps, so these are not small numbers relative to the edge in a typical options trade.</p>
+  <p>The proportional-cost model is the right first approximation for small hedges. For hedges large enough to move the underlying, <a class="cite" href="#ref-almgren2016">Almgren &amp; Li 2016</a> replace proportional costs with smooth market impact. The optimal hedge then trades at a finite rate towards a target that differs from the Black–Scholes delta, and permanent impact means the hedger's own trading feeds back into the underlying price, and therefore into the option's value. In production this is the same machinery as a schedule: the delta gap is an inventory to work off, with urgency set by gamma and by the cost of being unhedged.</p>
+  <div class="callout pitfall">
+    <p class="callout-title">Pitfall</p>
+    <p>Do not evaluate hedging tactics on cost alone. A wider band always looks cheaper. Report the hedge-error distribution next to the cost, on the same paths or the same historical days, as in Figure 12.3. Also aggregate delta across the whole book before hedging. Hedging each option separately trades offsetting deltas against each other and pays the spread on both sides.</p>
+  </div>
+
+  <h3 id="ch12-multileg">Multi-leg orders and legging risk</h3>
+  <p>Options strategies (verticals, straddles, risk reversals, calendars, and option-plus-stock "delta-neutral" packages) can be executed as a package on a complex order book, or legged one series at a time. The trade-off mirrors the futures roll.</p>
+  <ul>
+    <li><strong>As a package</strong>, you get one net price with no exposure between legs. Many options exchanges match complex orders against each other and against the individual legs, and some run short price-improvement auctions in which liquidity providers can respond to an exposed order with better prices. Package liquidity is thinner, and its displayed price can be stale against the legs.</li>
+    <li><strong>Legging</strong> lets you work each series at its own best time, using the timing logic of Figure 12.2. Between fills you carry the residual Greeks: for a vertical, net delta and vega of the filled leg, and for a delta-neutral package, outright delta until the stock leg is done. Size the legging window so that the residual exposure's standard deviation, for example \(|\Delta_{\text{resid}}|\,S\sigma\sqrt{\delta t}\) for the delta component, is small relative to the edge you expect to gain.</li>
+  </ul>
+  <p>Whichever route you take, measure the package against the sum of leg theos at the time of the fill, in vol points of the package's net vega, or in delta-adjusted price for packages with little vega. Leg-level slippage numbers are meaningless on their own when the legs were priced as a unit.</p>
+  <div class="callout eng">
+    <p class="callout-title">Engineering note</p>
+    <p>Keep a single, versioned contract-specification service: tick size (which can vary by price level), multiplier, currency, matching algorithm, implied-pricing eligibility, trading hours, last trade date and settlement method. Route every unit conversion through it. Most "mysterious" futures slippage outliers trace back to a wrong multiplier, a tick table change, or a roll mapping that sent orders to the expiring contract on its last thin day.</p>
+  </div>
+
+  <div class="takeaways">
+    <h4>Takeaways</h4>
+    <ul>
+      <li>Measure futures slippage in ticks and money. In large-tick contracts the filled-passive cost is about \(\pi-\tfrac12\) ticks, so queue position drives cost.</li>
+      <li>Read the matching rule per product. Pro-rata books reward size over time priority and create over-fill risk that participation caps do not control.</li>
+      <li>Roll through the calendar spread and treat the roll window as a schedule. Legging exposes you to outright volatility that is usually larger than the spread cost you were trying to save.</li>
+      <li>Measure options slippage against theo, computed from the underlying micro-price and the surface at the fill timestamp, in vol points. Quote-midpoint measures overstate costs and hide the value of timing.</li>
+      <li>Hedge with a no-trade band rather than a clock. The band scales as \((\kappa S\Gamma^2/\gamma)^{1/3}\), and in simulation it buys about 30% less hedge-error risk than fixed-interval hedging for the same cost.</li>
+    </ul>
+  </div>
+</section>

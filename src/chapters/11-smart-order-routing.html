@@ -1,0 +1,318 @@
+<section class="chapter" id="ch11" data-num="11" data-short="Smart order routing">
+  <header class="ch-head">
+    <p class="eyebrow"><span class="ch-num">Chapter 11</span><span>Routing</span></p>
+    <h2>Smart order routing and venue analysis</h2>
+    <p class="lede">Once the tactic has decided to post 500 shares at the bid or take 2,000 at the offer, the router decides where. In a fragmented market the same price can be available on a dozen lit exchanges, several inverted venues and a handful of dark pools. Each has its own fees, queue, latency and population of counterparties. Routing decisions are made in microseconds and are invisible in a parent-level slippage number, yet they decide whether passive fills come from benign flow or from the fastest traders in the market. This chapter covers the routing decisions, the metrics used to judge venues, and the two classic optimization formulations: Cont–Kukanov allocation and dark-pool allocation as censored learning.</p>
+  </header>
+
+  <h3 id="ch11-fragmentation">A fragmented market</h3>
+  <p>US equities trade on more than a dozen registered exchanges, dozens of alternative trading systems (ATSs) including dark pools and single-dealer platforms, and, for retail flow, wholesalers that internalize orders. Under Regulation NMS the exchanges' best displayed quotes are <em>protected</em>, and trading through them is generally prohibited. Routers handle this by sweeping the protected quotes, often with intermarket sweep orders that let a firm take liquidity on several venues at once. Fee caps, tick sizes and round-lot definitions come from the same regulation, and the 2024 amendments are still being phased in (<a href="#ch02">Chapter 2</a>; <a class="cite" href="#ref-sec2024tick">SEC 2024</a>).</p>
+  <p>In Europe, liquidity is split between primary regulated markets and multilateral trading facilities (MTFs). Systematic internalisers (SIs) trade bilaterally against client flow, and periodic auctions run frequent short call auctions that sit between lit and dark. MiFID II restricted dark trading with a double volume cap. The MiFIR review simplifies it into a single EU-wide cap; verify the current thresholds before encoding them in a router.</p>
+  <p>For a router the consequences are the same everywhere. The visible book is an aggregate of venues that sit in different data centres, publish data with different delays, charge different fees and attract different counterparties. The consolidated best bid and offer is a statistic, not a place where liquidity lives.</p>
+
+  <h3 id="ch11-decisions">The routing decisions</h3>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Decision</th><th>Question</th><th>Main inputs</th><th>Judged by</th></tr></thead>
+      <tbody>
+        <tr><td>Post</td><td>Which venue's queue should this passive order join?</td><td>Queue length, fee or rebate, fill probability, toxicity of fills</td><td>Time-to-fill, mid-to-mid markouts</td></tr>
+        <tr><td>Take</td><td>Which venues to hit, in which order, for how much?</td><td>Displayed size, take fee, chance of hidden or midpoint liquidity, fade risk</td><td>Fill ratio of IOCs, price improvement, reversion</td></tr>
+        <tr><td>Rest dark</td><td>Where to leave midpoint or conditional interest?</td><td>Fill history, minimum quantity, counterparty mix</td><td>Fill rate, markouts, information leakage</td></tr>
+        <tr><td>Sequence</td><td>When to send each child order?</td><td>Per-venue latency and jitter</td><td>Fill ratio on sweeps, quote fades</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p><strong>Posting.</strong> Extending equation (10.1) to venue \(v\), with make rebate \(r_v\) (negative if the venue charges to post), fill probability \(P_{f,v}\), adverse selection \(\mathcal A_v\) and clean-up cost \(C^{\text{clean}}\), the expected cost of a passive order is</p>
+  \[ \E[C_v] = -P_{f,v}\Big(\frac{s}{2} + r_v\Big) + P_{f,v}\,\mathcal A_v + (1 - P_{f,v})\, C^{\text{clean}} . \]
+  <p>Maker–taker venues pay a rebate to post and charge a fee to take. Inverted (taker–maker) venues do the reverse. Posting on an inverted venue costs money, but its queues are shorter because fewer people want to pay to post, so a passive order there fills sooner. Whether the faster fill is a better fill depends on who takes liquidity there, and that is an empirical question for markouts. Rebates are also a conflict of interest when the broker keeps them. <a class="cite" href="#ref-battalio2016">Battalio, Corwin &amp; Jennings 2016</a> find that limit-order execution quality, both fill rates and post-fill outcomes, is worse on venues with the highest take fees and rebates. They also document brokers routing non-marketable orders to maximize rebates.</p>
+  <p><strong>Taking.</strong> The all-in cost of a marketable order is the half-spread plus the take fee. A fee of 30 mils (0.3 cents) per share, the long-standing Reg NMS access-fee cap, is 0.6 bps on a $50 stock. That is comparable to the half-spread of a liquid large-cap. Routers also probe for non-displayed liquidity: midpoint IOCs to dark pools and hidden orders inside the spread can save the whole half-spread. A probe has a cost too: it reveals interest to whoever answers it.</p>
+
+  <h3 id="ch11-sweeps">Sweeping without being faded</h3>
+  <p>Suppose the router wants all the displayed offers across four venues. If it sends four IOCs at once, they arrive at different times because the venues sit at different network distances. The first execution prints on a public feed within microseconds. Fast liquidity providers who see it can cancel their offers on the other venues before the rest of the sweep arrives. This is <em>quote fading</em>, and it turns a sweep that "saw" 10,000 shares into one that gets 4,000 and then chases.</p>
+  <p>The fix is to synchronize arrivals. With measured one-way latency \(L_v\) to venue \(v\), send venue \(v\)'s order at \(t_v = T^\star - L_v\) so that every order arrives at \(T^\star\). The relevant constraint is</p>
+  \[ \max_v\big(t_v + L_v + \epsilon_v\big) - \min_v\big(t_v + L_v + \epsilon_v\big) \;<\; R , \]
+  <p>where \(\epsilon_v\) is latency jitter and \(R\) is the reaction time of the fastest competitor: their feed latency, decision time and wire time back to the other venues. Use high percentiles of the jitter distribution, not means, because the fade happens in the tail.</p>
+  <figure class="fig" id="fig-11-1">
+    <div class="diagram">
+      <svg viewBox="0 0 760 330" role="img" aria-label="Sweep timing. Top: sending to four venues at once, the slower two arrive after competitors react to the first print and are faded. Bottom: staggered sends arrive at the same moment and all fill.">
+        <text class="dg-text" x="12" y="22">Naive sweep: send all at t = 0</text>
+        <text class="dg-label" x="12" y="52">Venue A · 40 µs</text>
+        <text class="dg-label" x="12" y="77">Venue B · 110 µs</text>
+        <text class="dg-label" x="12" y="102">Venue C · 190 µs</text>
+        <text class="dg-label" x="12" y="127">Venue D · 320 µs</text>
+        <line class="dg-line-s1" x1="150" y1="48" x2="200" y2="48" marker-end="url(#dg-arrow-s1)"/>
+        <line class="dg-line-s1" x1="150" y1="73" x2="298" y2="73" marker-end="url(#dg-arrow-s1)"/>
+        <line class="dg-line-s1" x1="150" y1="98" x2="410" y2="98" marker-end="url(#dg-arrow-s1)"/>
+        <line class="dg-line-s1" x1="150" y1="123" x2="592" y2="123" marker-end="url(#dg-arrow-s1)"/>
+        <circle cx="206" cy="48" r="5" class="dg-fill-s1"/>
+        <circle cx="304" cy="73" r="5" class="dg-fill-s1"/>
+        <circle cx="416" cy="98" r="5" class="dg-fill-s2"/>
+        <circle cx="598" cy="123" r="5" class="dg-fill-s2"/>
+        <text class="dg-label" x="214" y="52">filled</text>
+        <text class="dg-label" x="312" y="77">filled</text>
+        <text class="dg-label" x="424" y="102">faded: offer cancelled</text>
+        <text class="dg-label" x="606" y="127">faded</text>
+        <line class="dg-line" x1="346" y1="34" x2="346" y2="136" stroke-dasharray="4 3"/>
+        <text class="dg-label" x="352" y="40">competitors react to A's print (≈ 140 µs)</text>
+
+        <text class="dg-text" x="12" y="182">Synchronized sweep: send at T* − latency</text>
+        <text class="dg-label" x="12" y="212">Venue A · send 290 µs</text>
+        <text class="dg-label" x="12" y="237">Venue B · send 220 µs</text>
+        <text class="dg-label" x="12" y="262">Venue C · send 140 µs</text>
+        <text class="dg-label" x="12" y="287">Venue D · send 10 µs</text>
+        <line class="dg-line-s1" x1="556" y1="208" x2="606" y2="208" marker-end="url(#dg-arrow-s1)"/>
+        <line class="dg-line-s1" x1="458" y1="233" x2="606" y2="233" marker-end="url(#dg-arrow-s1)"/>
+        <line class="dg-line-s1" x1="346" y1="258" x2="606" y2="258" marker-end="url(#dg-arrow-s1)"/>
+        <line class="dg-line-s1" x1="164" y1="283" x2="606" y2="283" marker-end="url(#dg-arrow-s1)"/>
+        <circle cx="612" cy="208" r="5" class="dg-fill-s1"/>
+        <circle cx="612" cy="233" r="5" class="dg-fill-s1"/>
+        <circle cx="612" cy="258" r="5" class="dg-fill-s1"/>
+        <circle cx="612" cy="283" r="5" class="dg-fill-s1"/>
+        <line class="dg-line" x1="612" y1="194" x2="612" y2="296" stroke-dasharray="4 3"/>
+        <text class="dg-label" x="620" y="200">all arrive at T* = 330 µs</text>
+        <text class="dg-label" x="620" y="246">all filled, before</text>
+        <text class="dg-label" x="620" y="260">any print is public</text>
+
+        <line class="dg-line-muted" x1="150" y1="306" x2="710" y2="306"/>
+        <line class="dg-line-muted" x1="150" y1="302" x2="150" y2="310"/>
+        <line class="dg-line-muted" x1="290" y1="302" x2="290" y2="310"/>
+        <line class="dg-line-muted" x1="430" y1="302" x2="430" y2="310"/>
+        <line class="dg-line-muted" x1="570" y1="302" x2="570" y2="310"/>
+        <line class="dg-line-muted" x1="710" y1="302" x2="710" y2="310"/>
+        <text class="dg-mono" x="150" y="324" text-anchor="middle">0</text>
+        <text class="dg-mono" x="290" y="324" text-anchor="middle">100</text>
+        <text class="dg-mono" x="430" y="324" text-anchor="middle">200</text>
+        <text class="dg-mono" x="570" y="324" text-anchor="middle">300</text>
+        <text class="dg-mono" x="710" y="324" text-anchor="middle">400 µs</text>
+      </svg>
+    </div>
+    <figcaption><b>Figure 11.1</b> Sweep timing across four venues with one-way latencies of 40, 110, 190 and 320 µs. Illustrative numbers. Sent simultaneously (top), the orders to C and D arrive after competitors have seen A's print and cancelled. Staggered by latency (bottom), all four arrive at the same moment, before any execution is public. Real latencies jitter, so the stagger is set from high percentiles.</figcaption>
+  </figure>
+
+  <h3 id="ch11-dark">Dark pools and midpoint liquidity</h3>
+  <p>A midpoint execution saves both sides the half-spread, which is why dark pools exist. The cost is uncertainty: you do not know whether anyone is there, and asking tells people that you are. The common instruments:</p>
+  <ul>
+    <li><strong>Midpoint pegs</strong> rest at the mid of the protected best bid and offer and re-price as it moves. Some venues offer midpoint orders with minimum resting times or other protections against short-lived interactions.</li>
+    <li><strong>Minimum quantity (MQ)</strong> instructions refuse fills below a size. They screen out small "pinging" orders used to detect resting interest, at the price of fewer fills.</li>
+    <li><strong>Conditional orders and indications of interest</strong> let a trader advertise interest on several venues at once and firm up only when a match is likely. This reduces the cost of resting dark everywhere, but the advertisements themselves leak information if counterparties are not screened.</li>
+  </ul>
+  <p>Dark fills are not free of adverse selection. A midpoint buy fills when a seller wants out, and an informed seller is happy to pay the mid. There is also a market-wide question. <a class="cite" href="#ref-comerton2015">Comerton-Forde &amp; Putniņš 2015</a> find that low levels of dark trading are benign for price discovery, but beyond a threshold, around 10% of volume in their sample, dark trading harms the informational efficiency of prices. That finding is part of why regulators cap dark volume.</p>
+
+  <h3 id="ch11-venues">Measuring venues</h3>
+  <p>Venue analysis compares where your child orders went and what happened next. The core metrics, computed per venue, order type (post, take, midpoint) and liquidity regime:</p>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Metric</th><th>Definition</th><th>Notes</th></tr></thead>
+      <tbody>
+        <tr><td>Fill rate</td><td>Filled shares ÷ routed shares</td><td>For passive orders, use survival estimates (<a href="#ch10">Chapter 10</a>); cancels are censored</td></tr>
+        <tr><td>Time to fill</td><td>Kaplan–Meier median or quantiles</td><td>Condition on queue ahead at placement</td></tr>
+        <tr><td>Mid-to-mid markout</td><td>\(d\,(m_{t+h} - m_t)/m_t \times 10^4\) at \(h\) = 1 s, 10 s, 60 s</td><td>Strips out the spread captured and isolates adverse selection; notional-weighted</td></tr>
+        <tr><td>Reversion</td><td>Mid move back after an aggressive fill</td><td>Large reversion means you paid temporary impact the venue's liquidity did not need</td></tr>
+        <tr><td>Price improvement</td><td>\(d\,(\text{far touch} - p)\) for takes; mid fills save \(s/2\)</td><td>Measured against the NBBO at the venue's receipt time, not your send time</td></tr>
+        <tr><td>Effective spread</td><td>\(2d\,(p - m_t)/m_t\)</td><td>Decomposes into realized spread and price impact (<a href="#ch04">Chapter 4</a>)</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>The scorecard below shows the typical shape. Venues where passive orders fill easily tend to be the venues where the fills are worst, because easy fills come from aggressive, often informed, takers. No venue dominates. The choice depends on what the tactic is trying to do: a passive order that must complete accepts some toxicity for fill rate, while an opportunistic order can wait for the benign venues.</p>
+  <figure class="fig" id="fig-11-2">
+    <div class="chart" id="chart-11-2"></div>
+    <figcaption><b>Figure 11.2</b> Venue scorecard for passive buy and sell child orders: fill rate against 1-second mid-to-mid markout (positive = price moved in the order's favour after the fill), with ±2 standard-error bars. Simulated, illustrative values for anonymized venue types. Markout standard deviation is 6 bps per fill, and per-venue fill counts range from 250 to 3,500.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    var venues = [
+      { g: 0, name: 'Lit A', fr: 34, mk: -0.9, n: 3000 }, { g: 0, name: 'Lit B', fr: 27, mk: -0.6, n: 2500 },
+      { g: 0, name: 'Lit C', fr: 42, mk: -1.5, n: 3500 }, { g: 0, name: 'Lit D', fr: 20, mk: -0.4, n: 1200 },
+      { g: 1, name: 'Inverted E', fr: 61, mk: -1.8, n: 2800 }, { g: 1, name: 'Inverted F', fr: 52, mk: -1.2, n: 1500 },
+      { g: 2, name: 'Dark X', fr: 14, mk: -0.3, n: 600 }, { g: 2, name: 'Dark Y', fr: 19, mk: -0.9, n: 800 },
+      { g: 2, name: 'Dark Z (min qty)', fr: 7, mk: 0.2, n: 250 }
+    ];
+    var groups = [[], [], []], anns = [];
+    venues.forEach(function (v) {
+      var se = 6 / Math.sqrt(v.n);
+      groups[v.g].push([v.fr, v.mk, v.name]);
+      anns.push({ type: 'segment', x0: v.fr, y0: v.mk - 2 * se, x1: v.fr, y1: v.mk + 2 * se, solid: true, color: v.g + 1 });
+      anns.push({ type: 'text', x: v.fr, y: v.mk, text: v.name, dx: 9, dy: 4 });
+    });
+    anns.push({ type: 'hline', y: 0, label: 'no adverse selection', align: 'right' });
+    MS.chart('#chart-11-2', {
+      height: 340,
+      x: { label: 'Passive fill rate (%)', domain: [0, 75] },
+      y: { label: '1-s mid-to-mid markout (bps)', domain: [-2.5, 1], format: function (v) { return v.toFixed(1); } },
+      series: [
+        { name: 'Lit, maker–taker', type: 'scatter', data: groups[0], color: 1, r: 5, opacity: 1, format: function (v) { return v.toFixed(2) + ' bps'; } },
+        { name: 'Inverted', type: 'scatter', data: groups[1], color: 2, r: 5, opacity: 1, format: function (v) { return v.toFixed(2) + ' bps'; } },
+        { name: 'Dark / midpoint', type: 'scatter', data: groups[2], color: 3, r: 5, opacity: 1, format: function (v) { return v.toFixed(2) + ' bps'; } }
+      ],
+      annotations: anns
+    });
+  });
+  </script>
+  <p><strong>Information leakage</strong> is the hardest venue metric because it shows up in the parent's price path, not in any one fill. A child order that rests visibly, pings a dark pool or sends an indication of interest can tell other participants that a larger order exists. They then trade ahead of it. Two measurement approaches work in practice. The event-study approach compares the mid drift over the following seconds to minutes after child placements on venue \(v\) with the drift after comparable placements elsewhere, matched on symbol, time of day and book state. The experimental approach randomizes a small fraction of routing decisions among venues the router considers equivalent, and compares parent-level slippage (<a href="#ch13">Chapter 13</a>).</p>
+  <div class="callout pitfall">
+    <p class="callout-title">Pitfall</p>
+    <p>Routing is endogenous, so raw venue comparisons are confounded. If the router sends easy orders to venue A and hard ones to venue B (small size, quiet markets, wide spreads), A's markouts look better because of the orders it received, not because of its counterparties. Compare like with like: same symbol, time bucket, order type, size bucket and book state. Better still, reserve a small randomized slice of flow among venues the router considers acceptable. A few percent of randomized routing buys unbiased venue comparisons for very little cost.</p>
+  </div>
+
+  <h3 id="ch11-allocation">Allocating across venues</h3>
+  <p><a class="cite" href="#ref-cont2017">Cont &amp; Kukanov 2017</a> extend the single-venue placement problem of <a href="#ch10">Chapter 10</a> to many venues. A buyer must acquire \(X\) shares within a short horizon. They choose a market order \(M\) and limit orders \(L_1, \dots, L_K\) on \(K\) venues. Venue \(k\) has \(Q_k\) shares queued ahead and random outflow \(\xi_k\) over the horizon, so the limit order fills \(A_k = \min\big(L_k, (\xi_k - Q_k)^+\big)\). With half-spread \(h = s/2\), take fee \(f\), make rebates \(r_k\), and per-share penalties \(\lambda_u\) for under-filling and \(\lambda_o\) for over-filling the target, the cost of an allocation in outcome \(\xi\) is</p>
+  \[ v(M, L; \xi) = (h + f)\,M - \sum_{k=1}^{K} (h + r_k)\,A_k + \lambda_u\Big(X - M - \sum_k A_k\Big)^{+} + \lambda_o\Big(M + \sum_k A_k - X\Big)^{+}. \]
+  <p>The expected cost \(V(M, L) = \E[v(M, L; \xi)]\) is convex, but the joint distribution of outflows across venues has no tractable form. Cont and Kukanov therefore minimize it by stochastic approximation, in the style of <a class="cite" href="#ref-robbins1951">Robbins &amp; Monro 1951</a>: sample an outflow vector from recent history, take a subgradient step, project onto non-negative sizes, and repeat with a decreasing step size. The subgradient follows directly from \(v\). Let \(F = M + \sum_k A_k\) be the total fill and \(\pi = -\lambda_u \ind_{\{F < X\}} + \lambda_o \ind_{\{F > X\}}\) the marginal penalty of one more filled share. Then</p>
+  \[ \frac{\partial v}{\partial M} = h + f + \pi, \qquad \frac{\partial v}{\partial L_k} = \ind_{\{\xi_k - Q_k > L_k\}}\,\big(\pi - h - r_k\big). \]
+  <p>An extra share on venue \(k\) only matters if that venue's outflow would have reached it. If it would, the share earns the spread plus rebate and moves the fill towards or past the target. The resulting allocations oversize limit orders on venues with uncertain outflow, splitting the target across queues so that the expected total fill is near \(X\). Market orders are used only when the under-fill penalty is high relative to the spread.</p>
+  <pre data-label="Python"><code class="language-python">import numpy as np
+
+def ck_allocate(X, Q, xi_hist, h, f, r, lam_u, lam_o, steps=20_000, lr0=200.0, seed=0):
+    """Cont-Kukanov style split of a buy of X shares into a market order M and
+    limit orders L[k] on K venues, by projected stochastic subgradient descent.
+    Q: (K,) shares queued ahead; xi_hist: (n, K) historical queue outflows over the horizon;
+    h: half-spread, f: take fee, r: (K,) make rebates, lam_u / lam_o: per-share penalties ($)."""
+    rng = np.random.default_rng(seed)
+    Q, r = np.asarray(Q, float), np.asarray(r, float)
+    M, L = 0.0, np.full(len(Q), X / len(Q))
+    for n in range(1, steps + 1):
+        xi = xi_hist[rng.integers(len(xi_hist))]       # resample a historical scenario
+        reach = np.maximum(xi - Q, 0.0)                 # outflow that reaches our orders
+        A = np.minimum(L, reach)                        # limit fills per venue
+        F = M + A.sum()
+        pi = -lam_u * (F < X) + lam_o * (F > X)         # marginal penalty of one more fill
+        gM = h + f + pi
+        gL = (reach > L) * (pi - h - r)
+        step = lr0 / np.sqrt(n)
+        M = max(0.0, M - step * gM)
+        L = np.maximum(0.0, L - step * gL)
+    return M, L</code></pre>
+  <p>In production the outflow scenarios come from a rolling window of the venue's own book data, the solution is recomputed in the background every few seconds per symbol, and the router applies the cached allocation on each decision. The structure of the answer, which venues get oversized orders and when market orders appear, is easy to monitor and sanity-check, which matters for a component that runs unattended.</p>
+
+  <h3 id="ch11-censored">Dark pools as a censored learning problem</h3>
+  <p>Dark-pool allocation adds a twist: you never observe the liquidity, only your fills. Send \(v_k\) shares to pool \(k\), where \(s_k\) shares of contra interest happen to be available. You receive \(\min(v_k, s_k)\). If the fill is below \(v_k\), you learn \(s_k\) exactly. If you are completely filled, you learn only that \(s_k \ge v_k\): the observation is censored. <a class="cite" href="#ref-ganchev2010">Ganchev, Nevmyvaka, Kearns &amp; Vaughan 2010</a> show how to learn an allocation under this feedback.</p>
+  <p>Two facts make it tractable. First, the expected fill from pool \(k\) is a sum of tail probabilities:</p>
+  \[ \E\big[\min(v_k, s_k)\big] = \sum_{i=1}^{v_k} \Prob(s_k \ge i), \]
+  <p>so the marginal value of the \(i\)-th share sent to pool \(k\) is \(T_k(i) = \Prob(s_k \ge i)\). That value is non-increasing in \(i\). A greedy allocation, which hands out shares one at a time to the pool with the highest next-share tail probability, is therefore optimal for known tails. Second, the tails can be estimated from censored data with a Kaplan–Meier-style product. The hazard \(\Prob(s_k = i \mid s_k \ge i)\) is estimated from the rounds in which we would have seen \(s_k = i\): those where the fill reached \(i\) and the allocation exceeded \(i\). Then \(\hat T_k(i+1) = \hat T_k(i)\,(1 - \hat h_i)\).</p>
+  <p>Exploration matters because the pools you starve are the ones you learn nothing about. Ganchev et al. use optimism: levels with too little data are treated as if liquidity continues, so the greedy step tries them. The figure uses that optimism plus a small \(\varepsilon\) of random allocation. This is the bandit view of the problem (<a class="cite" href="#ref-lattimore2020">Lattimore &amp; Szepesvári 2020</a>), with the twist that feedback is censored rather than merely noisy.</p>
+  <figure class="fig" id="fig-11-3">
+    <div class="controls" id="ctl-11-3"></div>
+    <div class="chart" id="chart-11-3"></div>
+    <figcaption><b>Figure 11.3</b> Learning a dark-pool allocation from censored fills. Simulated, three pools with independent contra liquidity per round, in lots: A is empty 70% of the time and otherwise holds 10–40 lots (uniform); B is Poisson with mean 6; C is geometric with \(\Prob(s \ge i) = 0.7^i\). Each round allocates one order greedily on Kaplan–Meier tail estimates (levels with fewer than 3 observations treated optimistically), with \(\varepsilon\) random exploration. Lines show each pool's share of the order (20-round trailing average). Dashed lines show the optimal shares computed from the true distributions.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    var ROUNDS = 400, VMAX = 40, P_A = 0.3, LAM_B = 6, P_C = 0.7;
+    function poisTail(lam, i) {
+      if (i <= 0) return 1;
+      var p = Math.exp(-lam), c = p;
+      for (var k = 1; k < i; k++) { p *= lam / k; c += p; }
+      return Math.max(0, 1 - c);
+    }
+    var trueTail = [
+      function (i) { return i <= 0 ? 1 : i <= 10 ? P_A : i <= 40 ? P_A * (41 - i) / 31 : 0; },
+      function (i) { return poisTail(LAM_B, i); },
+      function (i) { return i <= 0 ? 1 : Math.pow(P_C, i); }
+    ];
+    function sample(k, rng) {
+      if (k === 0) return rng() < P_A ? 10 + rng.int(31) : 0;
+      if (k === 1) return rng.poisson(LAM_B);
+      var s = 0; while (rng() < P_C) s++; return s;
+    }
+    function greedy(tail, V, rng) {
+      var v = [0, 0, 0];
+      for (var j = 0; j < V; j++) {
+        var best = -1, bk = 0;
+        for (var k = 0; k < 3; k++) {
+          var g = tail(k, v[k] + 1) + (rng ? 1e-9 * rng() : 0);
+          if (g > best) { best = g; bk = k; }
+        }
+        v[bk]++;
+      }
+      return v;
+    }
+    function expFill(v) {
+      var e = 0;
+      for (var k = 0; k < 3; k++) for (var i = 1; i <= v[k]; i++) e += trueTail[k](i);
+      return e;
+    }
+    MS.interactive('#chart-11-3', '#ctl-11-3', [
+      { key: 'V', label: 'Order size per round (lots)', min: 5, max: 40, step: 1, value: 20, fmt: function (v) { return v.toFixed(0); } },
+      { key: 'eps', label: 'Random exploration ε', min: 0, max: 0.3, step: 0.01, value: 0.05, fmt: function (v) { return v.toFixed(2); } },
+      { type: 'button', key: 'seed', label: 'New sample', value: 5 }
+    ], function (cfg) {
+      var V = Math.round(cfg.V), rng = MS.rng(cfg.seed);
+      var atRisk = [], events = [];
+      for (var k = 0; k < 3; k++) { atRisk.push(new Float64Array(VMAX + 2)); events.push(new Float64Array(VMAX + 2)); }
+      var est = [[], [], []];
+      function refreshEstimates() {
+        for (var k = 0; k < 3; k++) {
+          var T = [1], cur = 1;
+          for (var i = 0; i <= V; i++) {
+            var hz = atRisk[k][i] >= 3 ? events[k][i] / atRisk[k][i] : 0;
+            cur *= (1 - hz); T.push(cur);
+          }
+          est[k] = T;
+        }
+      }
+      var estTail = function (k, i) { return i < est[k].length ? est[k][i] : 0; };
+      var opt = greedy(function (k, i) { return trueTail[k](i); }, V, null), optFill = expFill(opt);
+      var shares = [[], [], []], hist = [[], [], []], regret = 0, lastGot = 0, lastOpt = 0;
+      for (var t = 0; t < ROUNDS; t++) {
+        refreshEstimates();
+        var v;
+        if (rng() < cfg.eps) { v = [0, 0, 0]; for (var j = 0; j < V; j++) v[rng.int(3)]++; }
+        else v = greedy(estTail, V, rng);
+        var got = expFill(v);
+        regret += optFill - got;
+        if (t >= ROUNDS - 100) { lastGot += got; lastOpt += optFill; }
+        for (k = 0; k < 3; k++) {
+          var s = sample(k, rng), f = Math.min(v[k], s);
+          for (var i = 0; i <= Math.min(f, v[k] - 1); i++) atRisk[k][i]++;
+          if (f < v[k]) events[k][f]++;
+          hist[k].push(v[k] / V);
+          var w = hist[k].slice(Math.max(0, hist[k].length - 20));
+          shares[k].push([t + 1, MS.mean(w)]);
+        }
+      }
+      var names = ['Pool A (rare, large)', 'Pool B (steady)', 'Pool C (small)'];
+      return {
+        height: 320,
+        x: { label: 'Round', domain: [1, ROUNDS] },
+        y: { label: 'Share of each order sent to the pool', domain: [0, 1], format: function (x) { return (x * 100).toFixed(0) + '%'; } },
+        series: names.map(function (nm, k) {
+          return { name: nm, data: shares[k], color: k + 1, format: function (x) { return (x * 100).toFixed(0) + '%'; } };
+        }),
+        annotations: [0, 1, 2].map(function (k) {
+          return { type: 'hline', y: opt[k] / V, color: k + 1, label: 'optimal ' + 'ABC'[k] + ' ' + opt[k] + '/' + V, align: k === 1 ? 'left' : 'right' };
+        }),
+        readout: [
+          { label: 'Optimal split A/B/C', value: opt.join(' / ') },
+          { label: 'Cumulative regret', value: regret.toFixed(0) + ' lots' },
+          { label: 'Efficiency, last 100 rounds', value: (100 * lastGot / lastOpt).toFixed(1) + '%' }
+        ]
+      };
+    });
+  });
+  </script>
+  <p>The simulation makes a point that fill-rate dashboards miss. Pool A is empty 70% of the time, so its naive fill rate is poor and a router ranking pools by fill rate would starve it. Yet when A has liquidity it has a lot, and the optimal allocation for a 20-lot order sends it about half the order. The censored tail estimate sees this; the fill rate does not.</p>
+
+  <h3 id="ch11-engineering">Running a router</h3>
+  <div class="callout eng">
+    <p class="callout-title">Engineering note</p>
+    <ul>
+      <li><strong>Latency from acks.</strong> Measure per-venue latency continuously from your own send timestamp to the venue's acknowledgement timestamp. That requires synchronized clocks (<a href="#ch15">Chapter 15</a>); otherwise measure round trips and halve them, accepting the asymmetry error. Keep distributions, not averages, and alert on shifts in the 99th percentile. Network routes and venue matching engines change without notice.</li>
+      <li><strong>Routing tables are configuration with consequences.</strong> Each venue entry carries supported order types, fee schedule at your actual tier, lot and price rules, protections and session times. Version it, review changes like code, and test it against a venue simulator. Fee tiers change monthly with your volume, so compute all-in costs from the tier you are actually on.</li>
+      <li><strong>Staleness detection.</strong> If a venue's direct feed falls silent or skips sequence numbers, its quotes in your consolidated book are stale. Mark them as such, stop routing passive orders on the basis of that venue's displayed size, and avoid taking against a price you cannot confirm.</li>
+      <li><strong>Venue-specific order types.</strong> Discretionary pegs, midpoint orders with minimum resting times, post-only, retail-liquidity programs and auction-only orders differ in detail between venues. Encode each venue's semantics explicitly in the routing table, and verify behaviour in certification environments rather than from documentation alone.</li>
+      <li><strong>Kill switches per venue.</strong> Disable a venue automatically on a spike in rejects, an abnormal fill rate (zero or implausibly high), a latency excursion or unacknowledged orders. Combine with firm-level market-access controls (<a class="cite" href="#ref-sec2010">SEC 2010</a>), and make re-enabling a deliberate human action.</li>
+    </ul>
+  </div>
+
+  <div class="takeaways">
+    <h4>Takeaways</h4>
+    <ul>
+      <li>Fragmentation means the same price lives on many venues with different fees, latencies and counterparties. Routing decides which fills you get, not just where they print.</li>
+      <li>Judge posting venues on fill rate <em>and</em> mid-to-mid markouts. Easy fills are often toxic fills, and rebates do not compensate for adverse selection.</li>
+      <li>Synchronize sweep arrivals using measured latency percentiles, or the slower venues fade.</li>
+      <li>Cont–Kukanov turns multi-venue allocation into a convex stochastic program that stochastic approximation solves from historical queue outflows.</li>
+      <li>Dark-pool allocation is learning under censored feedback. Estimate tail probabilities with Kaplan–Meier-style products and allocate greedily with optimism; raw fill rates mislead.</li>
+      <li>Routing is endogenous. Use matched comparisons or a small randomized slice of flow to compare venues honestly.</li>
+    </ul>
+  </div>
+</section>

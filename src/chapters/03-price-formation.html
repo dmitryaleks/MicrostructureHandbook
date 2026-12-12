@@ -1,0 +1,274 @@
+<section class="chapter" id="ch03" data-num="03" data-short="Price formation">
+  <header class="ch-head">
+    <p class="eyebrow"><span class="ch-num">Chapter 03</span><span>Theory</span></p>
+    <h2>Price formation and information</h2>
+    <p class="lede">Why does buying make the price go up, even when the buyer knows nothing? Because the other side cannot tell an uninformed execution algorithm from a trader with information, and prices efficiently anticipate the worst. Three classic models (Roll, Glosten–Milgrom and Kyle) turn that idea into formulas for the spread and for price impact. They give the vocabulary used for markouts in <a href="#ch04">Chapter 4</a> and for impact models in <a href="#ch05">Chapters 5</a> and <a href="#ch06">6</a>. This chapter also covers how to measure the information content of trades, and how to sign trades as buys or sells in the first place.</p>
+  </header>
+
+  <h3 id="ch03-noise">Efficient price and microstructure noise</h3>
+  <p>A useful fiction underlies most of microstructure. There is an <em>efficient price</em> \(m_t\), the expectation of the asset's value given all public information, which follows a martingale. What we observe, trade prices, deviates from it by <em>microstructure noise</em>: the bid–ask bounce, discreteness of the tick, and transient pressure from order flow,</p>
+  \[ p_t = m_t + u_t . \]
+  <p>Noise is small relative to daily moves but large relative to tick-by-tick moves, and that has direct engineering consequences. If \(u_t\) is i.i.d. with variance \(\omega^2\), consecutive trade-price returns \(r_t = \Delta m_t + u_t - u_{t-1}\) have</p>
+  \[ \Cov(r_t, r_{t-1}) = -\omega^2, \qquad \E\Bigl[\textstyle\sum_{t=1}^{n} r_t^2\Bigr] = \sigma^2 T + 2n\,\omega^2 . \]
+  <p>Trade-price returns are negatively autocorrelated, and realized variance computed from \(n\) trade-to-trade returns grows linearly with the sampling frequency. A volatility estimate built from tick-level trade prices for a risk model or a scheduler (<a href="#ch07">Chapter 7</a>) is biased upward unless it uses mid quotes or a coarser sampling grid. Signals built from trade prices pick up the bounce as spurious mean reversion.</p>
+
+  <h3 id="ch03-roll">The Roll model</h3>
+  <p><a class="cite" href="#ref-roll1984">Roll 1984</a> made the bounce explicit. Every trade happens at the bid or the ask, half a spread away from the efficient price:</p>
+  \[ p_t = m_t + \frac{s}{2}\,\varepsilon_t, \qquad \varepsilon_t \in\{-1,+1\}\ \text{i.i.d. with equal probability}, \qquad m_t = m_{t-1} + \xi_t , \]
+  <p>with \(\xi_t\) independent of the trade signs. Then</p>
+  \[ \Delta p_t = \xi_t + \frac{s}{2}\,(\varepsilon_t - \varepsilon_{t-1}) . \]
+  <p>In the autocovariance of consecutive price changes only the shared term \(\varepsilon_{t-1}\) survives:</p>
+  \[ \Cov(\Delta p_t, \Delta p_{t-1}) = \frac{s^2}{4}\,\Cov(\varepsilon_t - \varepsilon_{t-1},\ \varepsilon_{t-1}-\varepsilon_{t-2}) = -\frac{s^2}{4}\Var(\varepsilon_{t-1}) = -\frac{s^2}{4}, \]
+  <p>since \(\Var(\varepsilon)=1\). Inverting gives the Roll estimator,</p>
+  <div class="keyeq">
+    <p class="callout-title">Key equation · Roll spread estimator</p>
+    \[ \hat s = 2\sqrt{-\widehat{\Cov}(\Delta p_t, \Delta p_{t-1})}, \qquad \Var(\Delta p_t) = \sigma_\xi^2 + \frac{s^2}{2}. \tag{3.1} \]
+  </div>
+  <p>The estimator needs only a series of trade prices, which is why it is still used for markets without quote data and for historical studies. It has two weaknesses worth knowing. First, it is noisy: when the efficient price moves a lot per trade relative to the spread, the sample autocovariance is often <em>positive</em>, and the estimate is undefined. Second, it assumes independent trade signs. Real trade signs are strongly positively autocorrelated, because large orders are split into many child orders (<a href="#ch06">Chapter 6</a>), and that pushes the autocovariance toward zero and biases \(\hat s\) downward.</p>
+  <figure class="fig" id="fig-3-1">
+    <div class="controls" id="ctl-3-1"></div>
+    <div class="chart" id="chart-3-1"></div>
+    <figcaption><b>Figure 3.1</b> Simulated Roll model: trade prices \(p_t = m_t + \tfrac{s}{2}\varepsilon_t\) with i.i.d. signs and a Gaussian random-walk efficient price. Each point is a pair of consecutive price changes \((\Delta p_{t-1}, \Delta p_t)\) in cents, up to 700 shown. The dashed line is the least-squares fit; its slope estimates \(-\tfrac{s^2}{4}/(\sigma^2 + \tfrac{s^2}{2})\). Raise the efficient-price volatility or cut the sample size and the estimate degrades, sometimes becoming undefined.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    MS.interactive('#chart-3-1', '#ctl-3-1', [
+      { key: 's', label: 'True spread s (cents)', min: 1, max: 20, step: 1, value: 6, fmt: function (v) { return v.toFixed(0) + '¢'; } },
+      { key: 'sig', label: 'Efficient-price move per trade σ (cents)', min: 0.5, max: 10, step: 0.5, value: 2, fmt: function (v) { return v.toFixed(1) + '¢'; } },
+      { key: 'n', label: 'Trades in sample', min: 100, max: 20000, value: 2000, log: true, step: 0.02, fmt: function (v) { return MS.fmt.si(Math.round(v)); } },
+      { type: 'button', key: 'seed', label: 'New sample', value: 3 }
+    ], function (v) {
+      var rng = MS.rng(v.seed), n = Math.max(50, Math.round(v.n)), m = 0, prev = null, dp = [];
+      for (var i = 0; i < n; i++) {
+        var p = m + (v.s / 2) * rng.sign();
+        if (prev !== null) dp.push(p - prev);
+        prev = p;
+        m += v.sig * rng.normal();
+      }
+      var xs = dp.slice(0, -1), ys = dp.slice(1);
+      var mu = MS.mean(dp), g1 = 0;
+      for (var k = 1; k < dp.length; k++) g1 += (dp[k] - mu) * (dp[k - 1] - mu);
+      g1 /= (dp.length - 1);
+      var sHat = g1 < 0 ? 2 * Math.sqrt(-g1) : NaN;
+      var fit = MS.linreg(xs, ys);
+      var theory = -(v.s * v.s / 4) / (v.sig * v.sig + v.s * v.s / 2);
+      var L = Math.max(1, MS.quantile(dp.map(Math.abs), 0.995));
+      var step = Math.max(1, Math.floor(xs.length / 700)), pts = [];
+      for (var j = 0; j < xs.length; j += step) pts.push([xs[j], ys[j]]);
+      return {
+        height: 330,
+        x: { label: 'Previous price change Δp(t−1), cents', domain: [-L, L] },
+        y: { label: 'Price change Δp(t), cents', domain: [-L, L] },
+        series: [
+          { name: 'Consecutive changes', type: 'scatter', data: pts, color: 1, r: 2.6, opacity: 0.45 },
+          { name: 'Least-squares fit', data: [[-L, fit.predict(-L)], [L, fit.predict(L)]], color: 'ink', dash: true }
+        ],
+        readout: [
+          { label: 'True spread', value: v.s.toFixed(1) + '¢' },
+          { label: 'Roll estimate', value: isFinite(sHat) ? sHat.toFixed(2) + '¢' : 'undefined (cov ≥ 0)' },
+          { label: 'Autocovariance', value: g1.toFixed(2) + ' ¢²' },
+          { label: 'Slope fit / theory', value: fit.slope.toFixed(3) + ' / ' + theory.toFixed(3) }
+        ]
+      };
+    });
+  });
+  </script>
+
+  <h3 id="ch03-gm">Glosten–Milgrom: the spread as insurance</h3>
+  <p>Roll explains how the spread shows up in prices but not why it exists. <a class="cite" href="#ref-glosten1985">Glosten &amp; Milgrom 1985</a> derive it from information alone. The asset is worth either \(V_H\) or \(V_L\), and the market maker's prior that it is high is \(\theta\). Traders arrive one at a time. With probability \(\mu\) the trader is informed and buys if the value is high, sells if low. With probability \(1-\mu\) the trader is uninformed and buys or sells with equal probability. The market maker is competitive and risk-neutral, so each quote equals the expected value <em>conditional on the trade it would execute</em>:</p>
+  \[ a = \E[V \mid \text{buy}], \qquad b = \E[V\mid \text{sell}] . \]
+  <p>A buy is more likely when the value is high: \(\Prob(\text{buy}\mid V_H) = \mu + \tfrac{1-\mu}{2} = \tfrac{1+\mu}{2}\) and \(\Prob(\text{buy}\mid V_L) = \tfrac{1-\mu}{2}\). Bayes' rule gives the posterior after a buy and after a sell:</p>
+  \[ \theta^{+} = \frac{\theta(1+\mu)}{1+\mu(2\theta-1)}, \qquad \theta^{-} = \frac{\theta(1-\mu)}{1-\mu(2\theta-1)}, \]
+  <p>and the quotes are \(a = V_L + \theta^{+}(V_H-V_L)\) and \(b = V_L + \theta^{-}(V_H-V_L)\). At \(\theta = \tfrac12\) the spread is</p>
+  \[ a - b = \mu\,(V_H - V_L). \tag{3.2} \]
+  <p>The spread is proportional to the fraction of informed traders and to the size of their information. After each trade the market maker updates \(\theta\) to \(\theta^{+}\) or \(\theta^{-}\). Informed trading pushes the order flow in one direction, so the quotes drift toward the true value and the spread narrows as uncertainty resolves.</p>
+  <figure class="fig" id="fig-3-2">
+    <div class="controls" id="ctl-3-2"></div>
+    <div class="chart" id="chart-3-2"></div>
+    <figcaption><b>Figure 3.2</b> Simulated Glosten–Milgrom market. \(V_L=99\), \(V_H=101\), prior \(\theta=\tfrac12\), true value \(V_H\). Each step one trader arrives, informed with probability μ. The market maker quotes \(\E[V\mid\text{buy}]\) and \(\E[V\mid\text{sell}]\) and updates after every trade. A larger informed share widens the initial spread and speeds convergence to the true value.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    MS.interactive('#chart-3-2', '#ctl-3-2', [
+      { key: 'mu', label: 'Share of informed traders μ', min: 0.05, max: 0.9, step: 0.05, value: 0.3, fmt: function (v) { return (v * 100).toFixed(0) + '%'; } },
+      { type: 'button', key: 'seed', label: 'New trade sequence', value: 4 }
+    ], function (v) {
+      var VL = 99, VH = 101, theta = 0.5, mu = v.mu, rng = MS.rng(v.seed), T = 150;
+      var ask = [], bid = [], buys = 0, s0 = null, narrow = null;
+      for (var t = 0; t <= T; t++) {
+        var up = theta * (1 + mu) / (1 + mu * (2 * theta - 1));
+        var dn = theta * (1 - mu) / (1 - mu * (2 * theta - 1));
+        var a = VL + up * (VH - VL), b = VL + dn * (VH - VL);
+        ask.push([t, a]); bid.push([t, b]);
+        if (s0 === null) s0 = a - b;
+        if (narrow === null && a - b < 0.1 * s0) narrow = t;
+        if (t === T) break;
+        var isBuy = rng() < mu ? true : rng() < 0.5;
+        if (isBuy) { theta = up; buys++; } else { theta = dn; }
+      }
+      return {
+        height: 300,
+        x: { label: 'Trade number', domain: [0, T] },
+        y: { label: 'Quote ($)', domain: [98.8, 101.2], format: function (p) { return p.toFixed(1); }, tooltipFormat: function (p) { return '$' + p.toFixed(3); } },
+        series: [
+          { name: 'Ask = E[V | buy]', type: 'step', data: ask, color: 'ask' },
+          { name: 'Bid = E[V | sell]', type: 'step', data: bid, color: 'bid' }
+        ],
+        annotations: [
+          { type: 'hline', y: VH, label: 'true value 101' },
+          { type: 'hline', y: 100, label: 'prior mean 100' }
+        ],
+        readout: [
+          { label: 'Initial spread μ(V_H − V_L)', value: '$' + s0.toFixed(2) },
+          { label: 'Trades until spread < 10% of initial', value: narrow === null ? '> ' + T : String(narrow) },
+          { label: 'Buy share', value: (buys / T * 100).toFixed(0) + '%' }
+        ]
+      };
+    });
+  });
+  </script>
+  <p>Two lessons carry over to execution. First, the market maker cannot distinguish you from an informed trader, so an execution algorithm with no information still pays a spread set by the toxicity of the average flow. Venues and counterparties that see less informed flow can quote tighter, which is the economics behind segmented venues and retail internalization (<a href="#ch11">Chapter 11</a>). Second, <em>every</em> trade moves the quotes in its direction. A buy program pushes the price up through Bayesian updating alone, whether or not the buyer knows anything. That is the information-based view of market impact.</p>
+
+  <h3 id="ch03-kyle">Kyle: impact is linear in order flow</h3>
+  <p><a class="cite" href="#ref-kyle1985">Kyle 1985</a> models a single informed trader who chooses how much to trade, knowing that size gives information away. In the one-period version, the value is \(v\sim\mathcal N(p_0, \Sigma_0)\). The insider knows \(v\) and submits \(x\). Noise traders submit \(u\sim \mathcal N(0,\sigma_u^2)\), independent of \(v\). A competitive market maker sees only total flow \(y = x+u\) and sets \(p = \E[v\mid y]\). Look for a linear equilibrium \(x = \beta(v-p_0)\), \(p = p_0 + \lambda_K y\).</p>
+  <p><strong>Insider.</strong> Given \(\lambda_K\), expected profit is \(\E[(v-p)x\mid v] = (v - p_0 - \lambda_K x)\,x\). This is maximized at \(x = (v-p_0)/(2\lambda_K)\), so \(\beta = 1/(2\lambda_K)\).</p>
+  <p><strong>Market maker.</strong> With \(y = \beta(v-p_0) + u\) jointly Gaussian with \(v\), the conditional expectation is a linear projection:</p>
+  \[ \lambda_K = \frac{\Cov(v,y)}{\Var(y)} = \frac{\beta\Sigma_0}{\beta^2\Sigma_0 + \sigma_u^2}. \]
+  <p>Substituting \(\beta = 1/(2\lambda_K)\) gives \(\lambda_K\sigma_u^2 = \Sigma_0/(4\lambda_K)\), hence</p>
+  <div class="keyeq">
+    <p class="callout-title">Key equation · Kyle equilibrium</p>
+    \[ \lambda_K = \frac{\sqrt{\Sigma_0}}{2\,\sigma_u}, \qquad \beta = \frac{\sigma_u}{\sqrt{\Sigma_0}}, \qquad \Var(v\mid y) = \frac{\Sigma_0}{2}, \qquad \E[\text{insider profit}] = \frac{\sigma_u\sqrt{\Sigma_0}}{2}. \tag{3.3} \]
+  </div>
+  <p>The insider trades so that exactly half of the private information is revealed. The variance check: \(\beta^2\Sigma_0 = \sigma_u^2\), so \(\Var(v\mid y) = \Sigma_0\,\sigma_u^2/(\beta^2\Sigma_0+\sigma_u^2) = \Sigma_0/2\). Kyle's lambda \(\lambda_K\) is the price impact per unit of signed order flow. It is larger when there is more private information (\(\Sigma_0\)) and smaller when there is more noise trading to hide in (\(\sigma_u\)). In the continuous-time version the insider trades gradually, \(\lambda_K\) is constant over the trading period, and the price is a martingale that incorporates all private information by the end.</p>
+  <figure class="fig" id="fig-3-3">
+    <div class="controls" id="ctl-3-3"></div>
+    <div class="chart" id="chart-3-3"></div>
+    <figcaption><b>Figure 3.3</b> Simulated one-period Kyle market, 400 independent draws. Each point is the total order flow \(y\) (thousand shares) against the realized value change \(v-p_0\). The dashed line is the price the market maker sets, \(p - p_0 = \lambda_K y\), the conditional expectation of the value given the flow. The scatter around it is the half of the information that order flow does not reveal.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    MS.interactive('#chart-3-3', '#ctl-3-3', [
+      { key: 'sv', label: 'Private information √Σ₀ ($)', min: 0.5, max: 5, step: 0.1, value: 2, fmt: function (v) { return '$' + v.toFixed(1); } },
+      { key: 'su', label: 'Noise trading σ_u (thousand shares)', min: 1, max: 50, step: 1, value: 10, fmt: function (v) { return v.toFixed(0) + 'K'; } }
+    ], function (v) {
+      var rng = MS.rng(17), lam = v.sv / (2 * v.su), pts = [], ys = [], vs = [];
+      for (var i = 0; i < 400; i++) {
+        var z1 = rng.normal(), z2 = rng.normal();
+        var dv = v.sv * z1, y = v.su * z1 + v.su * z2;
+        pts.push([y, dv]); ys.push(y); vs.push(dv);
+      }
+      var X = 4.2 * v.su * Math.SQRT2, Yd = 4.2 * v.sv;
+      var r2 = MS.linreg(ys, vs).r2;
+      return {
+        height: 330,
+        x: { label: 'Total order flow y = x + u (thousand shares)', domain: [-X, X] },
+        y: { label: 'Value change v − p₀ ($)', domain: [-Yd, Yd] },
+        series: [
+          { name: 'Realized value change', type: 'scatter', data: pts, color: 3, r: 3, opacity: 0.55 },
+          { name: 'Price set by market maker, λ_K·y', data: [[-X, -lam * X], [X, lam * X]], color: 'ink', dash: true }
+        ],
+        readout: [
+          { label: 'λ_K', value: '$' + lam.toFixed(3) + ' per 1K shares' },
+          { label: 'Insider β', value: (v.su / v.sv).toFixed(1) + 'K shares per $' },
+          { label: 'Expected insider profit', value: MS.fmt.money(v.su * 1000 * v.sv / 2) },
+          { label: 'Share of value variance revealed (sample R²)', value: r2.toFixed(2) }
+        ]
+      };
+    });
+  });
+  </script>
+  <p>For an execution engineer, Kyle supplies two things. The first is the idea of a linear impact coefficient that can be estimated by regressing price changes on signed volume (<a href="#ch04">Chapter 4</a>). It is also the assumption behind the linear-impact Almgren–Chriss model (<a href="#ch07">Chapter 7</a>). The second is a warning. Your order flow is the market's \(u\) only if you hide it among other flow. Empirically, the impact of large orders is concave in size, closer to a square root than linear (<a href="#ch05">Chapter 5</a>), and much of it is transient (<a href="#ch06">Chapter 6</a>). Kyle's \(\lambda_K\) is best read as a local slope for small flows, not as a cost model for a 20%-of-ADV parent order.</p>
+
+  <h3 id="ch03-components">What the spread pays for</h3>
+  <p>The classic decomposition splits the half-spread into three components: <em>order processing</em> (the fixed costs and competitive margin of supplying liquidity), <em>inventory</em> (compensation for holding unwanted positions), and <em>adverse selection</em> (losses to better-informed traders, as in Glosten–Milgrom). <a class="cite" href="#ref-huang1997">Huang &amp; Stoll 1997</a> nest them in one model. Let \(M_t\) be the quote midpoint, \(P_t = M_t + \tfrac{S}{2}\varepsilon_t\) the trade price, \(\pi_A\) the adverse-selection share and \(\pi_I\) the inventory share of the half-spread. After a trade, market makers revise quotes in the trade's direction by the permanent and inventory parts:</p>
+  \[ \Delta M_t = (\pi_A+\pi_I)\,\frac{S}{2}\,\varepsilon_{t-1} + e_t, \qquad \Delta P_t = \frac{S}{2}\varepsilon_t + (\pi_A+\pi_I-1)\,\frac{S}{2}\,\varepsilon_{t-1} + e_t . \]
+  <p>If \(\pi_A + \pi_I = 0\), this collapses to the Roll model. In the basic version only the sum \(\pi_A + \pi_I\) is identified; separating adverse selection from inventory needs a second equation for how trade signs are serially correlated.</p>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Component</th><th>Economic source</th><th>Persistence of the quote move</th><th>Where it shows up in TCA</th></tr></thead>
+      <tbody>
+        <tr><td>Order processing</td><td>Fixed costs, fees, competition among liquidity providers</td><td>None: the price bounces back</td><td>Realized spread (<a href="#ch04">Chapter 4</a>)</td></tr>
+        <tr><td>Inventory</td><td>Risk of holding an unbalanced position</td><td>Temporary: reverts as inventory is laid off</td><td>Short-horizon markouts that decay</td></tr>
+        <tr><td>Adverse selection</td><td>Information in order flow</td><td>Permanent</td><td>Price impact at long markout horizons</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>This mapping is the reason markout curves (<a href="#ch04">Chapter 4</a>) are informative. A liquidity-taking fill whose price reverts within seconds paid mostly order-processing and inventory costs. A fill after which the price keeps moving in your direction paid for information, or for the market's belief that you had some.</p>
+
+  <h3 id="ch03-hasbrouck">Measuring information: Hasbrouck's VAR</h3>
+  <p><a class="cite" href="#ref-hasbrouck1991">Hasbrouck 1991</a> measures the information content of trades without a structural model. In event time, with \(r_t\) the mid-quote revision after trade \(t\) and \(x_t\) the trade sign (or signed volume), estimate a vector autoregression in which the trade can affect the same period's quote revision but not the reverse:</p>
+  \[ r_t = \sum_{i=1}^{p} a_i\, r_{t-i} + \sum_{i=0}^{p} b_i\, x_{t-i} + v_{1,t}, \qquad x_t = \sum_{i=1}^{p} c_i\, r_{t-i} + \sum_{i=1}^{p} d_i\, x_{t-i} + v_{2,t} . \]
+  <p>The cumulative impulse response of \(r\) to a trade innovation \(v_{2,t}\), summed over a long horizon, is the <em>permanent price impact</em> of an unexpected trade: the part of its effect on quotes that never reverts. Expected trades, those predictable from past signs, carry less information than surprises. The model also splits the variance of the efficient-price innovation into a part correlated with trade innovations and a remainder. The trade-correlated share measures how much price discovery happens through order flow (<a class="cite" href="#ref-hasbrouck2007">Hasbrouck 2007</a>).</p>
+  <pre data-label="Python"><code class="language-python">import numpy as np
+import pandas as pd
+from statsmodels.tsa.api import VAR
+
+def hasbrouck_permanent_impact(trades: pd.DataFrame, lags: int = 10, horizon: int = 50) -> float:
+    """Permanent mid-quote impact (bps) of a unit trade-sign innovation, Hasbrouck (1991).
+
+    trades: one row per trade, one trading day, continuous session only, in event time:
+      sign     +1 buyer-initiated, -1 seller-initiated
+      mid_pre  mid just before the trade
+    """
+    df = pd.DataFrame({
+        "x": trades["sign"].astype(float),
+        # quote revision after trade t: log(mid before t+1) - log(mid before t), in bps
+        "r": np.log(trades["mid_pre"]).diff().shift(-1) * 1e4,
+    }).dropna()
+    res = VAR(df[["x", "r"]]).fit(lags)       # x ordered first: trades move same-period quotes
+    irf = res.irf(horizon)
+    # orth_cum_effects[h, response, impulse]: cumulative response of r to an orthogonal x shock
+    one_sd = irf.orth_cum_effects[horizon, 1, 0]
+    return float(one_sd / np.sqrt(np.asarray(res.sigma_u)[0, 0]))   # per unit sign innovation
+</code></pre>
+  <p>Run it per stock and day, never across the overnight gap, and exclude auctions. Lag lengths of 5 to 20 trades are typical. The result is a clean, model-light measure of how toxic the average trade in a stock is, which is useful for comparing names, venues and time-of-day buckets before building anything heavier.</p>
+
+  <h3 id="ch03-signing">Signing trades</h3>
+  <p>Every model in this chapter, and most estimators in <a href="#ch04">Chapter 4</a>, needs the trade sign \(\varepsilon_t\): was the trade initiated by a buyer or a seller? There are two sources.</p>
+  <ul>
+    <li><strong>The exchange aggressor flag.</strong> In MBO feeds such as Nasdaq ITCH, each execution message references the resting order that traded, so the aggressor is the opposite side. CME MDP 3.0 trade messages carry an aggressor-side field. This is ground truth for on-exchange trades in the continuous session.</li>
+    <li><strong>Inference rules.</strong> Consolidated tapes and most historical data carry no aggressor side, so the sign must be inferred. The standard is <a class="cite" href="#ref-leeready1991">Lee &amp; Ready 1991</a>. A trade above the prevailing mid is a buy and below it a sell (the quote rule). A trade exactly at the mid is signed by the tick test: a buy if its price is above the last different trade price, a sell if below. Lee and Ready also lagged quotes by five seconds to correct for late quote reporting in their data. With modern timestamps, use the quote prevailing strictly before the trade on the same clock instead. For bars of aggregated volume, bulk volume classification splits volume by the standardized price change over the bar (<a class="cite" href="#ref-easley2012">Easley et al. 2012</a>).</li>
+  </ul>
+  <pre data-label="Python"><code class="language-python">import numpy as np
+import pandas as pd
+
+def lee_ready(trades: pd.DataFrame, quotes: pd.DataFrame) -> pd.Series:
+    """Sign trades +1/-1 (0 if undetermined). trades: ts, px. quotes: ts, bid, ask. Same clock."""
+    q = quotes.assign(mid=(quotes["bid"] + quotes["ask"]) / 2)[["ts", "mid"]].sort_values("ts")
+    t = pd.merge_asof(trades.sort_values("ts"), q, on="ts",
+                      allow_exact_matches=False)          # quote strictly before the trade
+    quote_rule = np.sign(t["px"] - t["mid"])
+    tick_test = np.sign(t["px"].diff()).replace(0, np.nan).ffill()   # last non-zero price change
+    sign = quote_rule.where(quote_rule != 0, tick_test)
+    return sign.fillna(0).astype(int)                      # indexed like the time-sorted trades
+
+def roll_spread(px: pd.Series) -> float:
+    """Roll (1984) estimator from trade prices; NaN when the autocovariance is non-negative."""
+    dp = px.diff().dropna().to_numpy()
+    g1 = np.cov(dp[1:], dp[:-1])[0, 1]
+    return 2.0 * np.sqrt(-g1) if g1 < 0 else np.nan
+</code></pre>
+  <div class="callout eng">
+    <p class="callout-title">Engineering note · aggressor side and quote alignment</p>
+    <ul>
+      <li><strong>Know what each feed gives you.</strong> Direct MBO feeds give the aggressor for on-exchange continuous trades. Auction crosses have no aggressor. Off-exchange prints reported to a FINRA trade reporting facility carry no side and may arrive seconds late (the reporting deadline is 10 seconds), so they cannot be aligned to quotes at microsecond precision. Store an <code>aggressor_source</code> column (exchange flag, Lee–Ready, tick test, unknown) next to every sign, and keep estimators able to filter on it.</li>
+      <li><strong>Align on one clock.</strong> On a direct feed, the execution and the resulting book change arrive in the same message or in sequence, so sequence order solves alignment. On consolidated data, use the participant (exchange) timestamp, not the SIP's processing timestamp, for both trades and quotes.</li>
+      <li><strong>Prevailing quote, strictly before.</strong> A trade that sweeps the ask triggers a quote update with the same exchange timestamp. Joining with <code>allow_exact_matches=True</code> can pick the post-trade quote and flip the sign. Measure how often the quote rule disagrees with the exchange flag on a sample where both exist. That disagreement rate is your misclassification estimate for data without flags.</li>
+    </ul>
+  </div>
+  <div class="callout pitfall">
+    <p class="callout-title">Pitfall · signing errors bias impact estimates toward zero</p>
+    <p>Misclassified trades add noise to the regressor in every impact regression. A fraction \(e\) of random sign errors scales the expected signed flow by \(1-2e\), so with 15% errors an estimated \(\lambda_K\) or propagator is attenuated by about 30% before any other problem. Midpoint and dark fills are where inference is weakest, and they are a growing share of volume. Never mix exchange-flagged and inferred signs in one estimate without recording which is which.</p>
+  </div>
+
+  <div class="takeaways">
+    <h4>Takeaways</h4>
+    <ul>
+      <li>Trade prices are an efficient price plus noise. Use mids or coarse sampling for volatility, or the bounce inflates it.</li>
+      <li>Roll: \(\Cov(\Delta p_t,\Delta p_{t-1}) = -s^2/4\). The estimator is simple, noisy, and biased down by sign autocorrelation.</li>
+      <li>Glosten–Milgrom: the spread is \(\mu(V_H-V_L)\) at the start, an insurance premium against informed flow that every uninformed trader pays. Every trade moves quotes in its direction.</li>
+      <li>Kyle: impact is linear in flow with \(\lambda_K = \sqrt{\Sigma_0}/(2\sigma_u)\). Treat it as a local slope; large orders follow the concave laws of <a href="#ch05">Chapter 5</a>.</li>
+      <li>Permanent impact (adverse selection) and transient impact (order processing, inventory) can be separated with markouts or Hasbrouck's VAR. Both depend on correctly signed trades.</li>
+    </ul>
+  </div>
+</section>

@@ -1,0 +1,62 @@
+<section class="chapter" id="appA" data-num="A" data-short="Notation">
+  <header class="ch-head">
+    <p class="eyebrow"><span class="ch-num">Appendix A</span><span>Reference</span></p>
+    <h2>Notation and conventions</h2>
+    <p class="lede">One symbol table for the whole handbook. Chapters introduce extra local symbols where needed and say so.</p>
+  </header>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Symbol</th><th>Meaning</th><th>Typical units</th></tr></thead>
+      <tbody>
+        <tr><td>\(d\)</td><td>Side of the parent order: \(+1\) buy, \(-1\) sell</td><td>–</td></tr>
+        <tr><td>\(X\)</td><td>Parent order size</td><td>shares, contracts</td></tr>
+        <tr><td>\(x_t\)</td><td>Remaining inventory to trade at time \(t\) (\(x_0=X\), \(x_T=0\))</td><td>shares</td></tr>
+        <tr><td>\(v_t=-\dot x_t\)</td><td>Trading rate</td><td>shares / day</td></tr>
+        <tr><td>\(T,\ N,\ \tau=T/N\)</td><td>Horizon, number of slices, slice length</td><td>days</td></tr>
+        <tr><td>\(S_t\)</td><td>Unaffected (efficient) price</td><td>price</td></tr>
+        <tr><td>\(m_t\)</td><td>Mid-price \((b_t+a_t)/2\) from best bid \(b_t\) and best ask \(a_t\)</td><td>price</td></tr>
+        <tr><td>\(p,\ \bar p\)</td><td>Trade price, average fill price</td><td>price</td></tr>
+        <tr><td>\(s\)</td><td>Quoted spread \(a_t-b_t\); half-spread \(s/2\)</td><td>price, bps, ticks</td></tr>
+        <tr><td>\(\varepsilon_t\)</td><td>Sign of trade \(t\) (\(+1\) buyer-initiated, \(-1\) seller-initiated)</td><td>–</td></tr>
+        <tr><td>\(\sigma\)</td><td>Daily return volatility (unless stated)</td><td>fraction / day</td></tr>
+        <tr><td>\(V\)</td><td>Average daily volume (ADV), unless stated</td><td>shares / day</td></tr>
+        <tr><td>\(Q,\ Q/V\)</td><td>Metaorder size, and as a fraction of daily volume</td><td>shares, –</td></tr>
+        <tr><td>\(\rho\)</td><td>Participation rate of a POV schedule</td><td>fraction</td></tr>
+        <tr><td>\(Y\)</td><td>Square-root-law prefactor: \(I(Q)=Y\sigma\sqrt{Q/V}\)</td><td>–</td></tr>
+        <tr><td>\(\eta,\ \gamma\)</td><td>Temporary and permanent impact coefficients</td><td>model-specific</td></tr>
+        <tr><td>\(\lambda\)</td><td>Risk aversion in mean–variance execution (Almgren–Chriss)</td><td>1 / currency</td></tr>
+        <tr><td>\(\kappa\)</td><td>Urgency, \(\kappa=\sqrt{\lambda\sigma^2/\eta}\); half-life \(1/\kappa\)</td><td>1 / day</td></tr>
+        <tr><td>\(\lambda_K\)</td><td>Kyle's lambda (price impact per unit signed volume)</td><td>price / share</td></tr>
+        <tr><td>\(G(\ell),\ C(\ell)\)</td><td>Propagator kernel; trade-sign autocorrelation at lag \(\ell\)</td><td>–</td></tr>
+        <tr><td>\(q^b,\ q^a\)</td><td>Size at the best bid and best ask</td><td>shares, lots</td></tr>
+        <tr><td>\(I\)</td><td>Queue imbalance \((q^b-q^a)/(q^b+q^a)\in[-1,1]\)</td><td>–</td></tr>
+        <tr><td>\(\mathcal M(h)\)</td><td>Markout at horizon \(h\): signed mid move after a fill</td><td>bps</td></tr>
+        <tr><td>\(\Delta,\ \Gamma,\ \mathcal V\)</td><td>Option delta, gamma, vega</td><td>–</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="callout key">
+    <p class="callout-title">Sign convention, once more</p>
+    <p>All costs are positive when they hurt the trader. Implementation shortfall in bps is \(d(\bar p-p_0)/p_0\times10^4\). A markout \(\mathcal M(h)=d\,(m_{t+h}-p)/p\times 10^4\) is positive when the price moved in the trade's favour after the fill. For a passive fill a negative markout is adverse selection.</p>
+  </div>
+</section>
+
+<section class="chapter" id="appB" data-num="B" data-short="References">
+  <header class="ch-head">
+    <p class="eyebrow"><span class="ch-num">Appendix B</span><span>Reference</span></p>
+    <h2>References</h2>
+    <p class="lede">Works cited in the text, alphabetical by first author. Regulatory items with moving compliance dates are marked "verify current status". The dates given were current as of December 2026.</p>
+  </header>
+  <h3 id="appB-further">Further reading</h3>
+  <p>If you read only a few books on this material, these cover it from complementary angles:</p>
+  <ul>
+    <li><strong>Practitioner foundations.</strong> <a class="cite" href="#ref-harris2003">Harris 2003</a> for how markets and order types actually work. <a class="cite" href="#ref-lehalle2018">Lehalle &amp; Laruelle 2018</a> for European and US market structure as seen from an execution desk.</li>
+    <li><strong>Theory and econometrics.</strong> <a class="cite" href="#ref-ohara1995">O’Hara 1995</a> for the information models of Chapter 3. <a class="cite" href="#ref-hasbrouck2007">Hasbrouck 2007</a> for the empirical toolkit of Chapters 3–4. <a class="cite" href="#ref-engle1998">Engle &amp; Russell 1998</a> for modelling irregularly spaced event data.</li>
+    <li><strong>Impact and order flow.</strong> <a class="cite" href="#ref-bouchaud2018">Bouchaud et al. 2018</a> is the most complete treatment of the square-root law, propagators and order-flow memory (Chapters 5, 6 and 9).</li>
+    <li><strong>Optimal execution and market making.</strong> <a class="cite" href="#ref-cartea2015">Cartea, Jaimungal &amp; Penalva 2015</a> and <a class="cite" href="#ref-gueant2016">Guéant 2016</a> develop the stochastic-control models of Chapters 7, 8 and 10 in depth. <a class="cite" href="#ref-kissell2013">Kissell 2013</a> is the practitioner's view of cost models and TCA.</li>
+    <li><strong>Surveys and context.</strong> <a class="cite" href="#ref-gould2013">Gould et al. 2013</a> on limit order books. <a class="cite" href="#ref-ohara2015">O’Hara 2015</a> on how high-frequency markets changed microstructure. <a class="cite" href="#ref-hendershott2011">Hendershott, Jones &amp; Menkveld 2011</a> and <a class="cite" href="#ref-menkveld2013">Menkveld 2013</a> on algorithmic liquidity provision. <a class="cite" href="#ref-engle2012">Engle, Ferstenberg &amp; Russell 2012</a> on measuring cost and risk together. <a class="cite" href="#ref-kearns2013">Kearns &amp; Nevmyvaka 2013</a> and <a class="cite" href="#ref-hambly2023">Hambly, Xu &amp; Yang 2023</a> on machine learning for execution.</li>
+  </ul>
+  <h3 id="appB-list">Bibliography</h3>
+  <!--REFERENCES-->
+  <p class="colophon">Execution Microstructure Handbook. All figures are simulated in the browser from the models described in their captions. They are illustrative and are not investment, legal or regulatory advice.</p>
+</section>

@@ -1,0 +1,328 @@
+<section class="chapter" id="ch07" data-num="07" data-short="Optimal execution">
+  <header class="ch-head">
+    <p class="eyebrow"><span class="ch-num">Chapter 07</span><span>Scheduling</span></p>
+    <h2>Optimal execution: Almgren–Chriss and beyond</h2>
+    <p class="lede">The scheduler decides how many shares to trade in each interval of the horizon. Trade too fast and you pay impact; trade too slowly and the price wanders away from your arrival benchmark. Almgren–Chriss turned this tension into a quadratic optimization with a closed-form answer, and that answer is still the backbone of most implementation-shortfall algorithms. This chapter derives it, shows how to pick its one free parameter, and extends it to drift, constraints and production re-planning.</p>
+  </header>
+
+  <h3 id="ch07-setup">From a benchmark to an optimization problem</h3>
+  <p>An implementation-shortfall order is judged against the arrival price (<a href="#ch01">Chapter 1</a>). Its realized cost is a random variable. The expected part comes from spread and impact, which depend on how fast you trade. The random part comes from price moves on the inventory you still hold, which grows the longer you wait. <a href="#ch00-tradeoff">Chapter 0</a> showed this trade-off for a constant-rate schedule. Here we let the shape of the schedule vary and ask which shape is best.</p>
+  <p><a class="cite" href="#ref-almgren2000">Almgren &amp; Chriss 2000</a> answer with a mean–variance criterion. Choose the trajectory to minimize expected shortfall plus \(\lambda\) times its variance:</p>
+  \[ \min_{x_1,\dots,x_{N-1}} \; \E[\IS] + \lambda \Var[\IS]. \]
+  <p>The decision variable is the whole trajectory, so this is a planning problem with \(N-1\) unknowns. It looks like a stochastic control problem, but with linear impact and arithmetic Brownian prices the optimal plan is deterministic and can be written down in closed form. <a class="cite" href="#ref-bertsimas1998">Bertsimas &amp; Lo 1998</a> had earlier solved the risk-neutral version by dynamic programming, which gives equal slices when no information variable is present. Almgren–Chriss added risk and with it the idea of urgency.</p>
+  <div class="callout key">
+    <p class="callout-title">Local units in this chapter</p>
+    <p>We follow Almgren–Chriss and measure volatility in <strong>price units</strong>: \(\sigma\) is the standard deviation of the price change over one day, in dollars per share. If daily return volatility is \(\sigma_r\), then \(\sigma \approx \sigma_r S_0\). All costs come out in currency. Divide by the notional \(X S_0\) and multiply by \(10^4\) to get basis points. The risk-aversion parameter \(\lambda\) then has units of 1/currency.</p>
+  </div>
+
+  <h3 id="ch07-model">The discrete Almgren–Chriss model</h3>
+  <p>Take a sell program of \(X\) shares over horizon \(T\), split into \(N\) slices of length \(\tau = T/N\) at times \(t_k = k\tau\). A buy program is the mirror image. Let \(x_k\) be the holdings after slice \(k\), with \(x_0 = X\) and \(x_N = 0\), and let \(n_k = x_{k-1} - x_k\) be the shares sold in slice \(k\) at average rate \(v_k = n_k/\tau\).</p>
+  <p>The model has two price processes. The <em>unaffected</em> price carries the market's random walk and the permanent impact of everything sold so far:</p>
+  \[ S_k = S_{k-1} + \sigma \tau^{1/2} \xi_k - \tau\, g\!\left(\frac{n_k}{\tau}\right), \qquad \xi_k \sim \mathcal N(0,1) \text{ i.i.d.} \]
+  <p>The price actually received in slice \(k\) is lower by a <em>temporary</em> impact that depends only on the current trading rate and does not persist:</p>
+  \[ \tilde S_k = S_{k-1} - h\!\left(\frac{n_k}{\tau}\right). \]
+  <p>The linear version, which gives the closed form, uses</p>
+  \[ g(v) = \gamma v, \qquad h(v) = \tfrac{s}{2}\sgn(v) + \eta v , \]
+  <p>with \(\gamma\) the permanent impact coefficient, \(\eta\) the temporary coefficient and \(\tfrac{s}{2}\) a fixed per-share cost, typically the half-spread plus fees.</p>
+
+  <h4>Expected shortfall and variance</h4>
+  <p>The shortfall of a sell program is the paper value minus the cash received, \(\IS = X S_0 - \sum_k n_k \tilde S_k\). Write \(S_{k-1} = S_0 + \sum_{j<k}\Delta_j\) with \(\Delta_j = \sigma\tau^{1/2}\xi_j - \tau g(n_j/\tau)\). Swapping the order of summation gives \(\sum_k n_k \sum_{j<k}\Delta_j = \sum_j \Delta_j \sum_{k>j} n_k = \sum_j \Delta_j x_j\), so</p>
+  \[ \IS = -\sum_{k=1}^{N} x_k\Big(\sigma\tau^{1/2}\xi_k - \tau g\big(\tfrac{n_k}{\tau}\big)\Big) + \sum_{k=1}^{N} n_k\, h\big(\tfrac{n_k}{\tau}\big). \]
+  <p>Each share still held is exposed to every later price move. Taking moments, the noise term contributes only to the variance:</p>
+  \[ \E[\IS] = \sum_k \tau x_k\, g\big(\tfrac{n_k}{\tau}\big) + \sum_k n_k\, h\big(\tfrac{n_k}{\tau}\big), \qquad \Var[\IS] = \sigma^2 \tau \sum_{k=1}^{N} x_k^2 . \]
+  <p>With linear impact the permanent term telescopes. Since \(x_k n_k = \tfrac12(x_{k-1}^2 - x_k^2) - \tfrac12 n_k^2\), we get \(\gamma\sum_k x_k n_k = \tfrac12\gamma X^2 - \tfrac12\gamma\sum_k n_k^2\). Adding the temporary term gives the expression to minimize:</p>
+  <div class="keyeq">
+    <p class="callout-title">Key equation · expected cost of a schedule</p>
+    \[ \E[\IS] = \tfrac12 \gamma X^2 + \tfrac{s}{2}\sum_{k=1}^N |n_k| + \frac{\tilde\eta}{\tau}\sum_{k=1}^N n_k^2, \qquad \tilde\eta = \eta - \tfrac12\gamma\tau. \tag{7.1} \]
+  </div>
+  <p>Three things are already visible. The permanent term \(\tfrac12\gamma X^2\) does not depend on the schedule: you pay half of your own permanent impact on average whatever you do. The fixed cost depends only on total volume traded, as long as the schedule never reverses direction. Everything schedule-dependent sits in \(\sum n_k^2\), which for a fixed total is smallest when the slices are equal. So a risk-neutral trader with linear impact trades TWAP.</p>
+
+  <h3 id="ch07-solution">The hyperbolic-sine schedule</h3>
+  <p>Assume the schedule is monotone, so \(\sum|n_k| = X\) is fixed. The objective reduces to</p>
+  \[ U(x) = \text{const} + \frac{\tilde\eta}{\tau}\sum_{k=1}^N (x_{k-1}-x_k)^2 + \lambda\sigma^2\tau\sum_{k=1}^{N-1} x_k^2 . \]
+  <p>It is a positive-definite quadratic in \(x_1,\dots,x_{N-1}\) (as long as \(\tilde\eta > 0\)), so the first-order conditions give the unique minimum. Setting \(\partial U/\partial x_j = 0\):</p>
+  \[ \frac{x_{j-1} - 2x_j + x_{j+1}}{\tau^2} = \tilde\kappa^2 x_j, \qquad \tilde\kappa^2 = \frac{\lambda\sigma^2}{\tilde\eta}. \]
+  <p>This is a discrete second derivative set equal to a multiple of the function, the difference-equation version of \(\ddot x = \kappa^2 x\). Its solutions are combinations of \(e^{\pm\kappa t_j}\), where \(\kappa\) solves the characteristic equation \(e^{\kappa\tau} - 2 + e^{-\kappa\tau} = \tilde\kappa^2\tau^2\). Imposing \(x_0 = X\) and \(x_N = 0\) gives</p>
+  <div class="keyeq">
+    <p class="callout-title">Key result · Almgren–Chriss trajectory</p>
+    \[ x_j = X\,\frac{\sinh\big(\kappa (T - t_j)\big)}{\sinh(\kappa T)}, \qquad \frac{2}{\tau^2}\big(\cosh(\kappa\tau) - 1\big) = \frac{\lambda\sigma^2}{\tilde\eta}. \tag{7.2} \]
+  </div>
+  <p>The trade list follows by differencing: \(n_j = \dfrac{2\sinh(\tfrac12\kappa\tau)}{\sinh(\kappa T)}\cosh\!\big(\kappa(T - t_{j-1/2})\big)\,X\), with \(t_{j-1/2} = (j-\tfrac12)\tau\). As \(\tau \to 0\), \(\tilde\eta \to \eta\) and the characteristic equation becomes</p>
+  \[ \kappa = \sqrt{\frac{\lambda\sigma^2}{\eta}} . \]
+  <p>The parameter \(\kappa\) has units of 1/time and is the schedule's <em>urgency</em>. Its inverse \(\theta = 1/\kappa\) is the e-folding time of the inventory, which Almgren–Chriss call the half-life of the trade. When \(\kappa T \gg 1\), holdings decay roughly like \(e^{-\kappa t}\), and half the order is done after about \(\theta\ln 2\). When \(\kappa T \ll 1\) (small \(\lambda\), cheap risk or expensive impact), \(\sinh\) is nearly linear and the trajectory tends to the straight line \(x(t) = X(1 - t/T)\): TWAP.</p>
+  <p>Urgency grows with risk aversion and with volatility, and falls with impact. A volatile, liquid stock should be traded faster than a calm, illiquid one with the same \(\lambda\). This is the intuition every scheduler encodes.</p>
+
+  <figure class="fig" id="fig-7-1">
+    <div class="controls" id="ctl-7-1"></div>
+    <div class="chart" id="chart-7-1"></div>
+    <figcaption><b>Figure 7.1</b> Remaining inventory under the discrete Almgren–Chriss schedule for a chosen risk aversion λ, against TWAP. Illustrative parameters: sell 500,000 shares (10% of a 5M ADV) at $50 over one 6.5-hour day in 26 fifteen-minute slices; price volatility $1.00/share/√day (2% daily); \(\eta = 10^{-7}\) $·day/share², \(\gamma = 10^{-7}\) $/share², half-spread $0.005. Costs and risk are computed exactly from equation (7.1) and the variance formula.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    /* Shared Almgren–Chriss helpers for Chapter 7 figures (namespaced on MS to avoid globals). */
+    MS.ch07 = (function () {
+      var P = { X: 5e5, S0: 50, sigma: 1.0, eta: 1e-7, gamma: 1e-7, half: 0.005, T: 1, N: 26 };
+      function kappaOf(lam, eta, p) {
+        var tau = p.T / p.N, etaT = eta - 0.5 * p.gamma * tau;
+        if (!(lam > 0)) return 0;
+        var c = 1 + 0.5 * (lam * p.sigma * p.sigma / etaT) * tau * tau;
+        return Math.log(c + Math.sqrt(c * c - 1)) / tau; /* arccosh(c) / tau */
+      }
+      function frac(k, t, T) {
+        /* sinh(k(T-t))/sinh(kT) in an overflow-safe form */
+        if (k * T < 1e-6) return 1 - t / T;
+        return Math.exp(-k * t) * (1 - Math.exp(-2 * k * (T - t))) / (1 - Math.exp(-2 * k * T));
+      }
+      function plan(lam, eta, p) {
+        p = p || P; eta = eta || p.eta;
+        var k = kappaOf(lam, eta, p), tau = p.T / p.N, xs = [], j;
+        for (j = 0; j <= p.N; j++) xs.push(p.X * frac(k, j * tau, p.T));
+        xs[p.N] = 0;
+        var etaT = eta - 0.5 * p.gamma * tau, n2 = 0, an = 0, x2 = 0;
+        for (j = 1; j <= p.N; j++) { var n = xs[j - 1] - xs[j]; n2 += n * n; an += Math.abs(n); x2 += xs[j] * xs[j]; }
+        var E = 0.5 * p.gamma * p.X * p.X + p.half * an + etaT / tau * n2;
+        var V = p.sigma * p.sigma * tau * x2, notional = p.X * p.S0;
+        return { kappa: k, x: xs, Ebps: E / notional * 1e4, SDbps: Math.sqrt(V) / notional * 1e4 };
+      }
+      return { P: P, plan: plan, kappaOf: kappaOf, frac: frac };
+    })();
+    var A = MS.ch07, P = A.P, hours = 6.5;
+    MS.interactive('#chart-7-1', '#ctl-7-1', [
+      { key: 'lam', label: 'Risk aversion λ (per $), log scale', min: 1e-8, max: 1e-4, step: 0.02, log: true, value: 1.6e-6,
+        fmt: function (v) { return v.toExponential(1); } }
+    ], function (v) {
+      var opt = A.plan(v.lam), tw = A.plan(0), tau = P.T / P.N;
+      var sel = opt.x.map(function (x, j) { return [j * tau * hours, 100 * x / P.X]; });
+      var twap = tw.x.map(function (x, j) { return [j * tau * hours, 100 * x / P.X]; });
+      var half = null;
+      for (var j = 1; j < opt.x.length; j++) {
+        if (opt.x[j] <= P.X / 2) {
+          var x0 = opt.x[j - 1], x1 = opt.x[j], f = (x0 - P.X / 2) / (x0 - x1 || 1);
+          half = ((j - 1) + f) * tau * hours; break;
+        }
+      }
+      return {
+        height: 300,
+        x: { label: 'Hours since start', domain: [0, hours], tickValues: [0, 1, 2, 3, 4, 5, 6], format: function (h) { return h.toFixed(0) + 'h'; }, tooltipFormat: function (h) { return h.toFixed(2) + ' h'; } },
+        y: { label: 'Remaining inventory (% of order)', domain: [0, 100] },
+        series: [
+          { name: 'Almgren–Chriss, selected λ', data: sel, color: 1, markers: true, r: 3, format: function (y) { return y.toFixed(1) + '%'; } },
+          { name: 'TWAP (λ = 0)', data: twap, color: 'ink', dash: true, format: function (y) { return y.toFixed(1) + '%'; } }
+        ],
+        annotations: [{ type: 'hline', y: 50, label: 'half done', align: 'right' }],
+        readout: [
+          { label: 'Urgency κ', value: opt.kappa.toFixed(2) + ' /day' },
+          { label: 'e-folding time 1/κ', value: opt.kappa > 0.01 ? (hours / opt.kappa).toFixed(2) + ' h' : '∞' },
+          { label: 'Half done after', value: half != null ? half.toFixed(2) + ' h' : '–' },
+          { label: 'E[IS]', value: opt.Ebps.toFixed(1) + ' bps' },
+          { label: 'sd[IS]', value: opt.SDbps.toFixed(0) + ' bps' }
+        ]
+      };
+    });
+  });
+  </script>
+  <p>With these parameters TWAP costs about 16 bps in expectation (5 bps of it the unavoidable half of permanent impact, 1 bp of half-spread) with a standard deviation of about 112 bps. At \(\lambda = 1.6\times10^{-6}\) per dollar, urgency is \(\kappa \approx 4\) per day, so the e-folding time is about 1.6 hours and half the order is done in a little over an hour. Expected cost rises to about 26 bps while the standard deviation falls to about 65 bps. Whether that exchange is worth it is exactly what \(\lambda\) encodes.</p>
+
+  <h4>Closed forms for cost and risk</h4>
+  <p>In the continuous limit the optimal trajectory \(x(t) = X\sinh(\kappa(T-t))/\sinh(\kappa T)\) has trading rate \(v(t) = X\kappa\cosh(\kappa(T-t))/\sinh(\kappa T)\), and both moments integrate in closed form:</p>
+  \[ \E[\IS] = \tfrac12\gamma X^2 + \tfrac{s}{2}X + \eta X^2\kappa\,\frac{\sinh(2\kappa T) + 2\kappa T}{4\sinh^2(\kappa T)}, \qquad \Var[\IS] = \sigma^2 X^2\,\frac{\sinh(2\kappa T) - 2\kappa T}{4\kappa\sinh^2(\kappa T)} . \]
+  <p>As \(\kappa\to 0\) these reduce to the TWAP values \(\eta X^2/T\) and \(\sigma^2X^2T/3\). For an urgent trade, \(\kappa T\gg1\), they approach \(\tfrac12\eta X^2\kappa\) and \(\sigma^2X^2/(2\kappa)\). Their product is then \(\tfrac14\eta\sigma^2X^4\), independent of \(\kappa\): in the urgent regime, halving the variance doubles the schedule-dependent impact cost.</p>
+
+  <h3 id="ch07-frontier">The efficient frontier and the choice of λ</h3>
+  <p>Each \(\lambda\) gives one schedule and one point \((\Var, \E)\). Tracing \(\lambda\) from zero upward draws the <em>efficient frontier</em>: the set of schedules that no other schedule beats on both mean and variance. TWAP sits at the minimum-cost end. By the envelope theorem the slope of the frontier at the point chosen by \(\lambda\) is</p>
+  \[ \frac{d\,\E}{d\,\Var} = -\lambda , \]
+  <p>so near TWAP the frontier is flat: the first reductions in risk cost almost nothing in expected impact. Every risk-averse trader should be at least slightly front-loaded. Further along, the frontier steepens and each extra unit of risk reduction gets expensive.</p>
+
+  <figure class="fig" id="fig-7-2">
+    <div class="controls" id="ctl-7-2"></div>
+    <div class="chart" id="chart-7-2"></div>
+    <figcaption><b>Figure 7.2</b> Efficient frontier of expected shortfall against its standard deviation, both in bps of notional. Illustrative: same order and parameters as Figure 7.1. Scaling impact moves the frontier, shown against the baseline (dashed). The orange point minimizes expected cost plus 1.645 standard deviations, the "value-at-risk" form of the objective at 95% confidence.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    var A = MS.ch07, P = A.P;
+    var lams = [0].concat(MS.logspace(1e-9, 1e-4, 140));
+    function frontier(eta) {
+      var pts = lams.map(function (l) { var p = A.plan(l, eta); return { l: l, sd: p.SDbps, E: p.Ebps, k: p.kappa }; });
+      return pts.sort(function (a, b) { return a.sd - b.sd; });
+    }
+    var base = frontier(P.eta);
+    MS.interactive('#chart-7-2', '#ctl-7-2', [
+      { key: 'lam', label: 'Risk aversion λ (per $), log scale', min: 1e-8, max: 1e-4, step: 0.02, log: true, value: 1.6e-6, fmt: function (v) { return v.toExponential(1); } },
+      { key: 'mult', label: 'Impact scale (× η)', min: 0.25, max: 4, step: 0.02, log: true, value: 1, fmt: function (v) { return '×' + v.toFixed(2); } }
+    ], function (v) {
+      var eta = P.eta * v.mult, cur = v.mult === 1 ? base : frontier(eta);
+      var sel = A.plan(v.lam, eta), tw = A.plan(0, eta);
+      var varOpt = cur.reduce(function (b, p) { return (p.E + 1.645 * p.sd < b.E + 1.645 * b.sd) ? p : b; }, cur[0]);
+      var series = [{ name: 'Frontier (current impact)', data: cur.map(function (p) { return [p.sd, p.E]; }), color: 1 }];
+      if (Math.abs(v.mult - 1) > 0.011) series.push({ name: 'Frontier (baseline η)', data: base.map(function (p) { return [p.sd, p.E]; }), color: 'muted', dash: true });
+      return {
+        height: 320,
+        x: { label: 'Standard deviation of shortfall (bps)', domain: [0, 120] },
+        y: { label: 'Expected shortfall (bps)', domain: [0, 160] },
+        series: series,
+        annotations: [
+          { type: 'point', x: tw.SDbps, y: tw.Ebps, label: 'TWAP', color: 'ink', dy: -10 },
+          { type: 'point', x: varOpt.sd, y: varOpt.E, label: 'min E + 1.645·sd', color: 2 },
+          { type: 'point', x: sel.SDbps, y: sel.Ebps, label: 'selected λ', color: 1, dx: 10, dy: 16 }
+        ],
+        readout: [
+          { label: 'Selected', value: sel.Ebps.toFixed(1) + ' bps ± ' + sel.SDbps.toFixed(0) },
+          { label: 'Its e-folding time', value: sel.kappa > 0.01 ? (6.5 / sel.kappa).toFixed(2) + ' h' : '∞' },
+          { label: 'VaR-form optimum', value: varOpt.E.toFixed(1) + ' bps ± ' + varOpt.sd.toFixed(0) + ' (1/κ = ' + (6.5 / varOpt.k).toFixed(2) + ' h)' }
+        ]
+      };
+    });
+  });
+  </script>
+
+  <h4>Three ways to pick λ</h4>
+  <p>Raw \(\lambda\) is hard to reason about because of its units: \(1.6\times10^{-6}\) per dollar means nothing to a trader. In production it is almost always derived from something more tangible.</p>
+  <ul>
+    <li><strong>From urgency.</strong> Specify the e-folding time \(\theta\) you want, for example "half done in the first hour" (\(\theta\approx 1/\ln 2\) hours). Then \(\lambda = \eta/(\sigma^2\theta^2)\). The urgency setting on an IS algo's front end (low, medium, high) usually maps to a target \(\kappa T\) such as 1, 3 or 8, which fixes \(\lambda\) per order once \(\sigma\) and \(\eta\) are estimated. This makes the trader's choice independent of the stock's units and liquidity.</li>
+    <li><strong>From value at risk.</strong> Minimize \(\E[\IS] + z\sqrt{\Var[\IS]}\) with \(z = 1.645\) for 95%. The solution lies on the same frontier, at the point where \(dE/d\,\mathrm{sd} = -z\), and in Figure 7.2 it is markedly more aggressive than the default selection: an e-folding time of about 40 minutes, roughly 50 bps of expected cost and 39 bps of standard deviation. Because \(z\) is dimensionless, the VaR form gives the same urgency for a $1M and a $100M order with the same participation, which some desks prefer.</li>
+    <li><strong>From utility.</strong> For a trader with constant absolute risk aversion \(A\) and normally distributed shortfall, maximizing expected utility is equivalent to minimizing \(\E + \tfrac{A}{2}\Var\), so \(\lambda = A/2\). <a class="cite" href="#ref-schied2009">Schied &amp; Schöneborn 2009</a> show that under CARA the optimal adaptive strategy in this model is the deterministic Almgren–Chriss one. Other utility shapes lead to adaptive strategies.</li>
+  </ul>
+  <div class="callout pitfall">
+    <p class="callout-title">Pitfall</p>
+    <p>Equation (7.1) needs \(\tilde\eta = \eta - \tfrac12\gamma\tau > 0\). With long slices and large permanent impact, \(\tilde\eta\) can turn negative. The cost then becomes concave in slice size and the "optimum" collapses into a single block trade. The model is not telling you to sweep the book: the discretization is too coarse for the impact parameters. Shorten the slices or re-examine the calibration. A related trap is mixing units. If \(\sigma\) is per day but \(\eta\) was calibrated with trading rates in shares per minute, \(\kappa\) is off by a factor of \(\sqrt{390}\approx 20\), and the schedule is wildly wrong while still looking smooth.</p>
+  </div>
+
+  <h3 id="ch07-alpha">Drift and short-term alpha</h3>
+  <p>The basic model assumes the unaffected price is a martingale. Execution desks often have a view, from the portfolio manager's signal, from order-flow imbalance (<a href="#ch09">Chapter 9</a>) or from known momentum after news. Let \(\alpha\) be the expected adverse drift in price per share per unit time: the rate at which the price is expected to move against the order (up for a buy, down for a sell). Each share still held then costs \(\alpha\,dt\) in expectation, and the continuous-time objective becomes</p>
+  \[ \min_x \int_0^T \Big(\eta\,\dot x^2 + \lambda\sigma^2 x^2 + \alpha x\Big)\,dt, \qquad x(0)=X,\ x(T)=0 . \]
+  <p>The Euler–Lagrange equation is \(\ddot x = \kappa^2 x + \alpha/(2\eta)\). Shifting by the constant particular solution \(x_p = -\alpha/(2\eta\kappa^2)\) reduces it to the homogeneous case, and the solution is</p>
+  \[ x(t) = x_p + \frac{(X - x_p)\sinh\big(\kappa(T-t)\big) - x_p\sinh(\kappa t)}{\sinh(\kappa T)} . \]
+  <p>In the risk-neutral limit \(\kappa\to0\) this becomes \(x(t) = X(1 - t/T) - \frac{\alpha}{4\eta}t(T-t)\): TWAP plus a parabolic tilt. The size of the tilt relative to the order is governed by the dimensionless ratio \(\alpha T^2/(\eta X)\), expected drift cost against impact cost. The same drift therefore matters far more for a small order than for a large one. At 10% of ADV and 15 bps per day of adverse drift, the ratio in our example is 1.5 and the schedule leans forward modestly. At 1% of ADV the ratio is 15, and the optimal plan dumps most of the order in the first hour.</p>
+
+  <figure class="fig" id="fig-7-3">
+    <div class="controls" id="ctl-7-3"></div>
+    <div class="chart" id="chart-7-3"></div>
+    <figcaption><b>Figure 7.3</b> Optimal trading rate with and without an expected adverse drift, as a multiple of the TWAP rate X/T. Illustrative continuous-time model: κ = 1.5/day, η = 10⁻⁷ $·day/share², ADV 5M shares at $50, one-day horizon. Positive drift means the price is expected to move against the order. A negative rate means the unconstrained optimum trades in the opposite direction, which real schedulers forbid with a constraint (see the QP below).</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    var eta = 1e-7, S0 = 50, ADV = 5e6, T = 1, kap = 1.5, hours = 6.5;
+    MS.interactive('#chart-7-3', '#ctl-7-3', [
+      { key: 'drift', label: 'Adverse drift (bps per day)', min: -50, max: 50, step: 1, value: 15, fmt: function (v) { return (v > 0 ? '+' : '') + v.toFixed(0) + ' bps'; } },
+      { key: 'size', label: 'Order size (% of ADV)', min: 1, max: 20, step: 1, value: 10, fmt: function (v) { return v.toFixed(0) + '%'; } }
+    ], function (v) {
+      var X = v.size / 100 * ADV, alpha = v.drift * 1e-4 * S0;
+      var xp = -alpha / (2 * eta * kap * kap), sh = Math.sinh(kap * T);
+      function rate(t, xpp) { return kap * ((X - xpp) * Math.cosh(kap * (T - t)) + xpp * Math.cosh(kap * t)) / sh; }
+      function hold(t, xpp) { return xpp + ((X - xpp) * Math.sinh(kap * (T - t)) - xpp * Math.sinh(kap * t)) / sh; }
+      var ts = MS.linspace(0, T, 131), withD = [], noD = [], minR = Infinity;
+      ts.forEach(function (t) {
+        var r1 = rate(t, xp) * T / X, r0 = rate(t, 0) * T / X;
+        withD.push([t * hours, r1]); noD.push([t * hours, r0]); if (r1 < minR) minR = r1;
+      });
+      var firstHour = 1 - hold(1 / hours, xp) / X;
+      return {
+        height: 300,
+        x: { label: 'Hours since start', domain: [0, hours], tickValues: [0, 1, 2, 3, 4, 5, 6], format: function (h) { return h.toFixed(0) + 'h'; }, tooltipFormat: function (h) { return h.toFixed(2) + ' h'; } },
+        y: { label: 'Trading rate (× TWAP rate)', zero: true },
+        series: [
+          { name: 'With drift', data: withD, color: 1, format: function (y) { return y.toFixed(2) + '×'; } },
+          { name: 'No drift (pure risk aversion)', data: noD, color: 'ink', dash: true, format: function (y) { return y.toFixed(2) + '×'; } }
+        ],
+        annotations: [{ type: 'hline', y: 1, label: 'TWAP rate', align: 'left' }],
+        readout: [
+          { label: 'Drift / impact ratio αT²/(ηX)', value: (alpha * T * T / (eta * X)).toFixed(2) },
+          { label: 'Done in first hour', value: (100 * firstHour).toFixed(0) + '%' },
+          { label: 'Unconstrained plan', value: minR < 0 ? 'reverses direction: needs n ≥ 0' : 'monotone' }
+        ]
+      };
+    });
+  });
+  </script>
+  <p>Real signals decay. A short-term order-flow signal carries information over minutes, not over the whole day. <a class="cite" href="#ref-lehalle2019">Lehalle &amp; Neuman 2019</a> model the signal as a mean-reverting process and show the optimal tilt is concentrated over the signal's lifetime and fades as it decays. <a class="cite" href="#ref-cartea2016of">Cartea &amp; Jaimungal 2016</a> derive closed-form strategies when the drift comes from the net order flow of other traders. In both, the structure of the answer is the one above: a risk-driven baseline plus a correction proportional to expected alpha divided by impact. The tactic layer (<a href="#ch10">Chapter 10</a>) can exploit fast signals with passive-versus-aggressive choices. The scheduler should only react to signals whose horizon is comparable to its own re-planning interval.</p>
+
+  <h3 id="ch07-extensions">Beyond the linear model</h3>
+  <p>Linear temporary impact is what makes the problem a quadratic program with a closed form. The empirical evidence of <a href="#ch05">Chapter 5</a> says impact is concave in size, and <a href="#ch06">Chapter 6</a> says it decays over time instead of vanishing instantly. Each relaxation of the model has a literature, and each changes the answer in a predictable direction.</p>
+  <ul>
+    <li><strong>Nonlinear temporary impact.</strong> <a class="cite" href="#ref-almgren2003">Almgren 2003</a> takes \(h(v) = \eta|v|^{k}\) and also lets volatility rise with trading rate ("trading-enhanced risk"). The Euler–Lagrange equation is then nonlinear and is solved numerically. With concave impact (\(k&lt;1\)), the marginal cost of trading faster is lower than in the linear model, so the optimal schedule is more urgent than (7.2) suggests for the same \(\lambda\).</li>
+    <li><strong>Stochastic liquidity and volatility.</strong> <a class="cite" href="#ref-almgren2012">Almgren 2012</a> lets \(\eta\) and \(\sigma\) follow random processes. The optimal strategy adapts its instantaneous urgency, trading faster when liquidity is good and when volatility is high, consistent with \(\kappa = \sqrt{\lambda\sigma^2/\eta}\) evaluated with the current state.</li>
+    <li><strong>Adaptive strategies.</strong> <a class="cite" href="#ref-lorenz2011">Lorenz &amp; Almgren 2011</a> drop the restriction to deterministic schedules. The mean–variance optimal adaptive strategy is "aggressive in the money": after a favourable price move it accelerates, spending part of the windfall on impact in exchange for lower remaining risk. The improvement over the static frontier is largest for large, urgent orders.</li>
+    <li><strong>Geometric prices.</strong> <a class="cite" href="#ref-gatheral2011">Gatheral &amp; Schied 2011</a> solve the problem under geometric Brownian motion with a time-averaged risk term and obtain closed-form strategies. Over intraday horizons the price level barely changes, so the arithmetic model is usually an adequate approximation.</li>
+    <li><strong>Transient impact.</strong> When impact decays with a finite memory, as in <a class="cite" href="#ref-obizhaeva2013">Obizhaeva &amp; Wang 2013</a>, the optimal schedule has blocks at the start and end and continuous trading in between. <a href="#ch06">Chapter 6</a> covers this family and its no-arbitrage constraints.</li>
+  </ul>
+  <h4>Time consistency</h4>
+  <p>Mean–variance objectives have an awkward property: variance is not additive over time, so the Bellman principle fails and an adaptive plan that is optimal at \(t=0\) is generally not the plan you would choose if you re-optimized at \(t&gt;0\). Lorenz and Almgren handle this by computing the pre-commitment optimum with a modified dynamic program. The static Almgren–Chriss solution avoids the problem: re-solving at time \(t\) from holdings \(x(t)\) over the remaining horizon \(T-t\) gives \(x(u) = x(t)\sinh(\kappa(T-u))/\sinh(\kappa(T-t))\), which is the same curve. That is why re-solving the static problem at every decision point, with updated inputs, is both practical and coherent.</p>
+
+  <h3 id="ch07-constraints">Constraints, volume time and the QP formulation</h3>
+  <p>Production schedules face constraints the closed form ignores:</p>
+  <ul>
+    <li>a cap on participation in each bucket, \(n_k \le \rho_{\max}\hat V_k\), where \(\hat V_k\) is forecast market volume;</li>
+    <li>no reversals, \(n_k \ge 0\) for a sell;</li>
+    <li>a reserved allocation for the closing auction (<a href="#ch08">Chapter 8</a>);</li>
+    <li>periods with no trading, such as a halt, an embargo or a time when the limit price is out of reach.</li>
+  </ul>
+  <p>Impact also depends on <em>participation</em>, not on raw shares: trading 10,000 shares at the open is cheaper than at lunch. Model the temporary cost of bucket \(k\) as \(c\,n_k^2/\hat V_k\), proportional to size times participation. The problem stays a convex quadratic program:</p>
+  \[ \min_{n}\; \sum_{k} \frac{c}{\hat V_k} n_k^2 + \lambda\sigma^2\tau\sum_k x_k^2 + \alpha\tau\sum_k x_k \quad \text{s.t.}\quad \sum_k n_k = X,\ \ 0 \le n_k \le \rho_{\max}\hat V_k,\ \ x_k = X - \textstyle\sum_{j\le k} n_j . \]
+  <p>Set \(\lambda = \alpha = 0\) and remove the cap. The Lagrangian condition \(2c\,n_k/\hat V_k = \mu\) gives \(n_k \propto \hat V_k\): <strong>VWAP is the risk-neutral optimal schedule when impact scales with participation</strong>. This links the two worlds of this chapter and the next. More generally, if variance also accrues in proportion to volume, changing the clock from time to cumulative expected volume turns the participation-scaled problem back into exactly the Almgren–Chriss form. <a href="#ch08">Chapter 8</a> uses this "volume time" to build IS algorithms that follow the intraday volume curve.</p>
+  <pre data-label="Python · closed form and constrained QP"><code class="language-python">import numpy as np
+import cvxpy as cp
+
+def ac_trajectory(X, T, N, sigma, eta, gamma, lam):
+    """Discrete Almgren-Chriss holdings x_0..x_N (eq. 7.2). sigma in $/share/sqrt(day)."""
+    tau = T / N
+    eta_t = eta - 0.5 * gamma * tau
+    assert eta_t > 0, "slices too long for this permanent impact: shorten tau"
+    t = np.linspace(0.0, T, N + 1)
+    if lam <= 0:
+        return X * (1.0 - t / T)                        # TWAP
+    c = 1.0 + 0.5 * (lam * sigma**2 / eta_t) * tau**2
+    kappa = np.arccosh(c) / tau
+    # overflow-safe sinh(k(T-t))/sinh(kT)
+    x = X * np.exp(-kappa * t) * (1 - np.exp(-2 * kappa * (T - t))) / (1 - np.exp(-2 * kappa * T))
+    x[-1] = 0.0
+    return x
+
+def constrained_schedule(X, vol_fcst, sigma, c, lam, alpha=0.0, rho_max=0.15, T=1.0):
+    """Participation-aware schedule. vol_fcst: forecast market volume per bucket (N,).
+    Temporary cost of bucket k is c * n_k**2 / V_k; alpha is adverse drift in $/share/day."""
+    N = len(vol_fcst)
+    tau = T / N
+    if rho_max * vol_fcst.sum() < X:
+        raise ValueError("infeasible: participation cap too tight for the order size")
+    n = cp.Variable(N)
+    x = X - cp.cumsum(n)                                 # holdings after each bucket
+    objective = (cp.sum(cp.multiply(c / vol_fcst, cp.square(n)))
+                 + lam * sigma**2 * tau * cp.sum_squares(x)
+                 + alpha * tau * cp.sum(x))
+    constraints = [cp.sum(n) == X, n >= 0, n <= rho_max * vol_fcst]
+    cp.Problem(cp.Minimize(objective), constraints).solve(solver=cp.OSQP, warm_start=True)
+    return n.value</code></pre>
+  <div class="callout eng">
+    <p class="callout-title">Engineering note</p>
+    <p>Evaluate \(\sinh(\kappa(T-t))/\sinh(\kappa T)\) in the factored exponential form used above. The naive ratio overflows a double once \(\kappa T\) passes about 710, which happens for very urgent orders measured in short time units. For the QP, problems with a few hundred buckets solve in a few milliseconds with OSQP. Warm-start from the previous solution when re-planning, and check feasibility before calling the solver: an infeasible participation cap should produce an explicit fallback (extend the horizon, raise the cap, or route the remainder to the close) and an alert, never a silent failure.</p>
+  </div>
+
+  <h3 id="ch07-production">Running it in production</h3>
+  <p>A production IS scheduler is a receding-horizon controller built around equation (7.2) or the QP:</p>
+  <ol>
+    <li>At each re-plan time, gather the remaining quantity, the remaining time, and fresh estimates of \(\sigma\) (an intraday realized-volatility forecast blended with the daily forecast), of impact (from spread, depth and the volume forecast, <a href="#ch05">Chapter 5</a>) and of any alpha.</li>
+    <li>Solve for the full remaining schedule.</li>
+    <li>Release only the next bucket's target to the tactic layer, then repeat.</li>
+  </ol>
+  <p>Because the static solution is time-consistent, the re-plan reproduces the original curve when nothing has changed. It deviates only when the inputs move, which is the point. Re-plan on a fixed clock (every bucket) and on events: fills falling behind or ahead by more than a tolerance, a jump in spread or volatility, a limit price becoming binding, or a halt.</p>
+  <div class="callout pitfall">
+    <p class="callout-title">Pitfall</p>
+    <p>Feeding raw short-window realized volatility into \(\kappa\) makes the schedule twitch: a single noisy five-minute bar can double urgency and then halve it again. Smooth the inputs (EWMA or a Bayesian blend with the daily forecast) and rate-limit how fast \(\kappa\) may change between re-plans. A second trap is believing the linear model's promise that slowing down keeps saving money. Under the square-root law, peak impact depends mainly on total size \(Q/V\) and only weakly on duration (<a href="#ch05">Chapter 5</a>). Stretching a large order over two days saves less impact than linear models predict while the risk keeps growing, so calibrate the cost side to your own fills before trusting the frontier.</p>
+  </div>
+  <div class="callout eng">
+    <p class="callout-title">Engineering note</p>
+    <p>Log the planned trajectory at every re-plan alongside the executed one. Post-trade attribution (<a href="#ch13">Chapter 13</a>) needs to separate three questions: was the plan good, did the tactic layer follow it, and did the market cooperate? Without the plan history only the last question can be answered. Keep \(\lambda\), the \(\kappa\) actually used, and the inputs \((\sigma, \eta, \alpha, \hat V)\) in the same record, versioned with the model code.</p>
+  </div>
+
+  <div class="takeaways">
+    <h4>Takeaways</h4>
+    <ul>
+      <li>With linear impact and arithmetic prices, mean–variance optimal execution is a deterministic schedule \(x(t) = X\sinh(\kappa(T-t))/\sinh(\kappa T)\) with urgency \(\kappa = \sqrt{\lambda\sigma^2/\eta}\). TWAP is the risk-neutral special case.</li>
+      <li>Half of your own permanent impact is paid whatever the schedule. Only the temporary-impact term \(\sum n_k^2\) and the risk term depend on the shape.</li>
+      <li>The efficient frontier is flat near TWAP, so a little front-loading reduces risk almost for free. Pick \(\lambda\) through urgency (e-folding time), a VaR multiplier or a utility, never as a raw number.</li>
+      <li>Drift adds a tilt proportional to \(\alpha T^2/(\eta X)\). The same signal matters much more for small orders than for large ones.</li>
+      <li>In production, solve a constrained QP with participation-scaled impact, re-plan on a receding horizon with smoothed inputs, and log every plan for attribution.</li>
+    </ul>
+  </div>
+</section>

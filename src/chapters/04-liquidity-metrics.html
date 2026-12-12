@@ -1,0 +1,313 @@
+<section class="chapter" id="ch04" data-num="04" data-short="Liquidity metrics">
+  <header class="ch-head">
+    <p class="eyebrow"><span class="ch-num">Chapter 04</span><span>Measurement</span></p>
+    <h2>Liquidity and cost metrics</h2>
+    <p class="lede">Every routing rule, placement tactic and venue choice in the rest of this handbook is judged by a handful of numbers computed from fills and quotes: spreads, markouts and price-impact coefficients. Each is simple to define and easy to get subtly wrong. A one-millisecond clock skew or a join in the wrong direction turns a good venue into a toxic one on the dashboard. This chapter defines the metrics precisely, shows how they relate to each other, and covers the engineering that keeps them honest at millions of fills a day.</p>
+  </header>
+
+  <h3 id="ch04-spreads">Spreads: quoted, effective, realized</h3>
+  <p>Consider a single trade at price \(p\) at time \(t\). Let \(d=+1\) if the trade buys and \(d=-1\) if it sells. For your own fills \(d\) is your side. For market-wide trade data it is the side of the aggressor, the party that crossed the spread (<a href="#ch03">Chapter 3</a> covers how to infer it when the feed does not say). Let \(b_t, a_t\) be the best bid and ask prevailing just before the trade and \(m_t=(b_t+a_t)/2\) the mid. Four measures, all usually quoted in basis points (multiply by \(10^4\)), describe what the trade cost and where that cost went:</p>
+  \[ \text{QS}_t=\frac{a_t-b_t}{m_t},\qquad \text{ES}=\frac{2d\,(p-m_t)}{m_t},\qquad \text{RS}(h)=\frac{2d\,(p-m_{t+h})}{m_t},\qquad \text{PI}(h)=\frac{2d\,(m_{t+h}-m_t)}{m_t}. \]
+  <p>The <strong>quoted spread</strong> \(\text{QS}\) is the cost a round trip would pay at the touch. The <strong>effective spread</strong> \(\text{ES}\) is what this trade actually paid relative to the mid, doubled so that it is comparable with the quoted spread. A fill at the ask has \(\text{ES}=\text{QS}\), a fill inside the spread has \(\text{ES}&lt;\text{QS}\) (price improvement), and a midpoint fill has \(\text{ES}=0\). The <strong>realized spread</strong> \(\text{RS}(h)\) is what the liquidity provider on the other side kept once the mid has moved for \(h\) seconds. The <strong>price impact</strong> \(\text{PI}(h)\) is how far the mid moved in the trade's direction over the same horizon. Adding the last two cancels \(m_{t+h}\):</p>
+  <div class="keyeq">
+    <p class="callout-title">Key identity</p>
+    \[ \text{ES} \;=\; \text{RS}(h) \;+\; \text{PI}(h)\qquad\text{for every horizon } h. \tag{4.1} \]
+  </div>
+  <p>The identity splits the taker's cost into two parts. One part compensates the liquidity provider (the realized spread). The other is the provider's loss to the information or the impact that the trade carried (the price impact). A worked example: a buy of 500 shares lifts the ask at $50.02 when the bid is $50.00, so \(m_t=50.01\). Sixty seconds later the mid is $50.025.</p>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Measure</th><th>Computation</th><th class="num">bps</th></tr></thead>
+      <tbody>
+        <tr><td>Quoted spread</td><td>(50.02 − 50.00) / 50.01</td><td class="num">4.0</td></tr>
+        <tr><td>Effective spread</td><td>2 × (50.02 − 50.01) / 50.01</td><td class="num">4.0</td></tr>
+        <tr><td>Price impact, 60 s</td><td>2 × (50.025 − 50.01) / 50.01</td><td class="num">6.0</td></tr>
+        <tr><td>Realized spread, 60 s</td><td>2 × (50.02 − 50.025) / 50.01</td><td class="num">−2.0</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>The provider who sold at $50.02 is now short against a mid of $50.025 and has lost 2 bps on a round-trip basis. For a liquidity taker this is the expected outcome when the trade carries information. For a liquidity provider, a venue whose realized spreads are negative on average is a venue where it is being picked off. Both readings use the same identity, which is why execution desks compute it on both their aggressive and their passive fills.</p>
+  <p>Two choices affect every number in this section. The first is <em>which mid</em>: the consolidated best bid and offer (NBBO in US equities), the local book of the executing venue, or a direct-feed reconstruction of the consolidated book. They differ by the latency between venues, which matters at sub-second horizons. The second is <em>which instant</em>: \(m_t\) must be the mid prevailing strictly before the trade. The quote update caused by the trade itself is often stamped with the same timestamp and must not be used.</p>
+
+  <h3 id="ch04-markouts">Markouts</h3>
+  <p>A markout is the per-fill version of the realized spread, viewed from the trader's own side. With the convention of <a href="#appA">Appendix A</a>, positive means the price moved in the fill's favour after the fill:</p>
+  \[ \mathcal M(h) \;=\; d\,\frac{m_{t+h}-p}{p}\times 10^4 \;\approx\; -\tfrac12\,\text{RS}(h). \]
+  <p>A second, <strong>mid-referenced</strong> variant removes the spread that was paid or earned at the fill and keeps only the subsequent price move:</p>
+  \[ \mathcal M^{\text{mid}}(h) \;=\; d\,\frac{m_{t+h}-m_t}{m_t}\times 10^4 \;=\; \tfrac12\,\text{PI}(h),\qquad \mathcal M(h)\;\approx\;\mathcal M^{\text{mid}}(h)\;-\;\tfrac12\,\text{ES}. \]
+  <p>The two variants answer different questions. \(\mathcal M(h)\) asks whether the fill was profitable at horizon \(h\), including the spread. \(\mathcal M^{\text{mid}}(h)\) asks what the market did after you traded, which isolates information and impact. A passive buy at the bid starts with \(\mathcal M(0)=+s/2\) in bps, because it bought below the mid. An aggressive buy at the ask starts with \(\mathcal M(0)=-s/2\). What happens next is the interesting part.</p>
+  <figure class="fig" id="fig-4-1">
+    <div class="controls" id="ctl-4-1"></div>
+    <div class="chart" id="chart-4-1"></div>
+    <figcaption><b>Figure 4.1</b> Markout curves by fill type for a stock with a 4 bps spread. Illustrative: each curve is a sum of saturating exponentials, \(\mathcal M(h)=\mathcal M(0)+\sum_j A_j(1-e^{-h/\tau_j})\), with amplitudes and time scales chosen to reproduce the typical shapes. The confidence band assumes 5,000 independent passive fills, 2% daily volatility and a 6.5-hour session. Switch the reference to the mid at fill to see the price moves with the spread stripped out.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    var H = MS.logspace(0.001, 300, 90);
+    function sat(h, tau) { return 1 - Math.exp(-h / tau); }
+    var types = [
+      { name: 'Passive (limit at touch)', m0: 2.0, f: function (h) { return -3.0 * sat(h, 0.8) - 0.4 * sat(h, 60); } },
+      { name: 'Aggressive (take at touch)', m0: -2.0, f: function (h) { return 0.9 * sat(h, 0.05) + 0.6 * sat(h, 30); } },
+      { name: 'Lit midpoint peg', m0: 0, f: function (h) { return -0.6 * sat(h, 2) - 0.3 * sat(h, 60); } },
+      { name: 'Dark pool (midpoint)', m0: 0, f: function (h) { return -0.3 * sat(h, 5) - 1.0 * sat(h, 120); } }
+    ];
+    function fmtH(v) { return v < 1 ? +(v * 1000).toPrecision(3) + ' ms' : +v.toPrecision(3) + ' s'; }
+    MS.interactive('#chart-4-1', '#ctl-4-1', [
+      { type: 'select', key: 'ref', label: 'Markout reference', value: 'fill',
+        options: [{ value: 'fill', label: 'Fill price (Appendix A)' }, { value: 'mid', label: 'Mid at fill (spread removed)' }] },
+      { type: 'toggle', key: 'ci', label: '95% band for passive fills (n = 5,000)', value: true }
+    ], function (v) {
+      var series = types.map(function (tp, i) {
+        var base = v.ref === 'fill' ? tp.m0 : 0;
+        return { name: tp.name, color: i + 1, data: H.map(function (h) { return [h, base + tp.f(h)]; }) };
+      });
+      if (v.ci) {
+        var p = types[0], base0 = v.ref === 'fill' ? p.m0 : 0;
+        series.push({
+          name: '95% band, passive', type: 'band', color: 1, legend: false,
+          data: H.map(function (h) {
+            var c = base0 + p.f(h), se = 200 * Math.sqrt(h / 23400) / Math.sqrt(5000);
+            return [h, c - 1.96 * se, c + 1.96 * se];
+          })
+        });
+      }
+      return {
+        height: 320,
+        x: { type: 'log', label: 'Horizon after fill (log scale)', format: fmtH, tooltipFormat: fmtH },
+        y: { label: v.ref === 'fill' ? 'Markout vs fill price (bps, + = favourable)' : 'Markout vs mid at fill (bps)' },
+        series: series
+      };
+    });
+  });
+  </script>
+  <p>The passive curve is the one that surprises people new to execution. It starts at \(+2\) bps, the half-spread earned, and within a second or two it falls below zero. The fill was conditional on someone choosing to trade against you, and the people who choose to cross the spread are disproportionately the ones who expect the price to move. In large-tick stocks there is also a mechanical reason. A resting buy order at the bid fills while the bid queue is being consumed, and a queue being consumed is the best short-term predictor that the bid is about to be exhausted and the mid will tick down (<a href="#ch09">Chapter 9</a>). Passive fills therefore cluster just before adverse moves. This is <em>adverse selection</em>, the winner's curse of liquidity provision, and it is the main reason a limit order is worth less than the half-spread it appears to earn (<a href="#ch10">Chapter 10</a>).</p>
+  <p>Aggressive fills show the mirror image. They start at \(-s/2\) and recover part of it as the mid moves in the trade's direction. The very fast rise, over tens of milliseconds, is often your own footprint: taking the last shares at the ask moves the ask up. The slower rise is the information or momentum of the parent order. The midpoint and dark curves start at zero, since there is no spread to earn, and drift negative because fills there are also conditional on a counterparty's choice. Each venue has its own decay time and depth of adverse selection, and that is exactly what venue analysis measures (<a href="#ch11">Chapter 11</a>).</p>
+
+  <h4>Horizons, noise and sample size</h4>
+  <p>Short horizons (1 ms to 1 s) capture latency effects: stale quotes being picked off, your own quote updates racing the market, the effect of a speed bump. Medium horizons (1 s to 60 s) capture adverse selection and short-term information. Long horizons (5 minutes and beyond) capture the parent order's own impact and alpha, but they drown in noise. The standard deviation of a single markout grows like the volatility over the horizon. With 2% daily volatility over a 23,400-second session,</p>
+  \[ \operatorname{sd}\big(\mathcal M(h)\big)\;\approx\;200\,\sqrt{h/23{,}400}\ \text{bps}\;=\;1.3\ \text{bps at 1 s},\quad 10.1\ \text{at 60 s},\quad 22.6\ \text{at 300 s}. \]
+  <p>Telling apart two venues whose 60-second markouts differ by 0.5 bps, with a two-sided 5% test and 80% power, needs about \(2(1.96+0.84)^2\times10.1^2/0.5^2\approx 6{,}400\) independent fills per venue. Fills are rarely independent. Fills from the same parent order share the same market move, and fills in the same minute share the same news. Cluster the standard errors by parent order or by time bucket (<a href="#ch13">Chapter 13</a>), and expect the effective sample to be several times smaller than the raw count.</p>
+
+  <h4>Aggregation choices</h4>
+  <ul>
+    <li><strong>Weighting.</strong> Equal weighting per fill describes the tactic. Notional weighting describes the money. Report both, because small fills on wide-spread stocks can dominate an equal-weighted average.</li>
+    <li><strong>Normalization.</strong> Pooling markouts across symbols with different spreads mixes scales. Dividing by the quoted spread at the fill (markouts "in spreads") or by the horizon volatility makes cross-symbol averages meaningful.</li>
+    <li><strong>Robust statistics.</strong> Markout distributions have fat tails. Report the median and a trimmed mean beside the mean, and investigate rather than delete the outliers. They are often halts, crossed books or bad prints.</li>
+    <li><strong>Segmentation.</strong> Segment by fill type, venue, order type, time of day, spread regime (one tick vs wider) and the parent's participation rate. A pooled markout hides the interactions that routing decisions depend on.</li>
+  </ul>
+
+  <h3 id="ch04-venues">Decomposing effective spread by venue</h3>
+  <p>Applying identity (4.1) to all trades executed on a venue, from the liquidity taker's side, shows who earns the spread there. A venue where takers pay a full effective spread but providers keep little of it (low realized spread, high price impact) attracts informed takers. Posting there is expensive in adverse selection even when the rebate looks generous. A venue with positive realized spreads is one where providers are being paid for the risk they take.</p>
+  <figure class="fig" id="fig-4-2">
+    <div class="controls" id="ctl-4-2"></div>
+    <div class="chart" id="chart-4-2"></div>
+    <figcaption><b>Figure 4.2</b> Effective spread split into realized spread and price impact for five hypothetical venues. Illustrative: each venue has an effective spread ES and a price impact that builds as \(\text{PI}(h)=\text{PI}_\infty(1-e^{-h/\tau_v})\) with a venue-specific \(\tau_v\). The realized spread is \(\text{ES}-\text{PI}(h)\). Change the horizon to see realized spreads shrink as the information in the trades is revealed.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    var venues = [
+      { name: 'Lit A (maker–taker)', es: 4.0, pi: 3.1, tau: 20 },
+      { name: 'Lit B (inverted)', es: 3.8, pi: 3.9, tau: 5 },
+      { name: 'Lit C', es: 4.2, pi: 2.6, tau: 40 },
+      { name: 'Midpoint dark pool', es: 0.0, pi: 1.4, tau: 60 },
+      { name: 'Periodic auction', es: 1.2, pi: 0.9, tau: 60 }
+    ];
+    MS.interactive('#chart-4-2', '#ctl-4-2', [
+      { type: 'select', key: 'h', label: 'Horizon h', value: 60,
+        options: [{ value: 1, label: '1 second' }, { value: 10, label: '10 seconds' }, { value: 60, label: '60 seconds' }, { value: 300, label: '5 minutes' }] }
+    ], function (v) {
+      var es = [], rs = [], pi = [];
+      venues.forEach(function (vn) {
+        var p = vn.pi * (1 - Math.exp(-v.h / vn.tau));
+        es.push([vn.name, vn.es]); pi.push([vn.name, p]); rs.push([vn.name, vn.es - p]);
+      });
+      return {
+        height: 300,
+        y: { label: 'bps (round-trip convention)' },
+        series: [
+          { name: 'Effective spread', type: 'bar', color: 'ink', data: es },
+          { name: 'Realized spread', type: 'bar', color: 3, data: rs },
+          { name: 'Price impact', type: 'bar', color: 2, data: pi }
+        ]
+      };
+    });
+  });
+  </script>
+  <p>The midpoint pool is a useful edge case. Its effective spread is zero by construction, so the identity forces \(\text{RS}=-\text{PI}\). Every basis point the price moves after a midpoint trade is a loss for the passive side. Whether that loss is acceptable depends on what the passive side would have paid elsewhere, which is the comparison the markout curves of Figure 4.1 make.</p>
+
+  <h3 id="ch04-kyle-lambda">Kyle's λ: price impact per unit of flow</h3>
+  <p>Kyle's model (<a href="#ch03">Chapter 3</a>, <a class="cite" href="#ref-kyle1985">Kyle 1985</a>) predicts that prices move linearly with net order flow, with slope \(\lambda_K\). The empirical counterpart is a regression over intervals \(k\) of fixed length:</p>
+  \[ \Delta m_k \;=\; \lambda_K\,\text{SV}_k \;+\; e_k,\qquad \text{SV}_k=\sum_{i\in k}\varepsilon_i\,v_i, \]
+  <p>where \(\text{SV}_k\) is signed volume, the sum of trade signs \(\varepsilon_i\) times sizes \(v_i\). The units are price per share. Desks usually report \(\lambda_K\) in bps per 1,000 shares or in bps per 1% of ADV so it can be compared across stocks. Three choices determine what the estimate means:</p>
+  <ul>
+    <li><strong>Interval length.</strong> Short intervals are dominated by tick discreteness: the mid moves in half-ticks, so a 30-second change is often zero or one half-tick regardless of flow. Long intervals let transient impact decay inside the interval (<a href="#ch06">Chapter 6</a>), so the slope converges towards the permanent part. The estimate is a function of the horizon, which is the same lesson as Figure 4.1.</li>
+    <li><strong>What counts as flow.</strong> Signed volume weights a 10,000-share print a hundred times more than a 100-share print, but impact per trade is strongly concave in size (<a class="cite" href="#ref-lillo2003">Lillo, Farmer &amp; Mantegna 2003</a>). Signed trade counts or log-volume often fit better. Order flow imbalance, which also counts limit-order additions and cancellations at the touch, explains far more of the variance (<a href="#ch09">Chapter 9</a>).</li>
+    <li><strong>Depth.</strong> The slope scales roughly inversely with the depth at the touch, so \(\lambda_K\) is time-varying even within a day. Estimate it in regimes (time-of-day buckets, spread state) rather than as one number per stock.</li>
+  </ul>
+  <figure class="fig" id="fig-4-3">
+    <div class="controls" id="ctl-4-3"></div>
+    <div class="chart" id="chart-4-3"></div>
+    <figcaption><b>Figure 4.3</b> Estimating Kyle's λ by regressing mid changes on signed volume. Simulated: five 6.5-hour sessions of trades arriving at 0.6 per second, persistent signs (each trade flips sign with probability 0.2), log-normal sizes (median 100 shares). Each 1,000 shares moves the mid by 0.5 bps permanently and 0.5 bps transiently (30 s decay), both scaled by 1,000 / depth. Non-flow noise is Gaussian, and the observed mid sits on a 1 bp grid. The dashed lines show the immediate and permanent slopes. The fitted slope falls between them, at a position set by the interval length.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    var SEC = 23400 * 5, r = MS.rng(42);
+    var sv = new Float64Array(SEC), xi = new Float64Array(SEC), sgn = 1;
+    for (var t = 0; t < SEC; t++) {
+      var n = r.poisson(0.6), s = 0;
+      for (var k = 0; k < n; k++) {
+        if (r() < 0.2) sgn = -sgn;
+        s += sgn * 100 * Math.exp(0.8 * r.normal());
+      }
+      sv[t] = s / 1000;
+      xi[t] = r.normal();
+    }
+    MS.interactive('#chart-4-3', '#ctl-4-3', [
+      { key: 'L', label: 'Interval length', min: 1, max: 300, value: 30, log: true, fmt: function (v) { return Math.round(v) + ' s'; } },
+      { key: 'noise', label: 'Non-flow noise (bps per √s)', min: 0, max: 1, step: 0.05, value: 0.15, fmt: function (v) { return v.toFixed(2); } },
+      { key: 'depth', label: 'Depth at touch (shares)', min: 300, max: 5000, step: 100, value: 1000, fmt: function (v) { return MS.fmt.int(v); } }
+    ], function (v) {
+      var L = Math.max(1, Math.round(v.L)), scale = 1000 / v.depth;
+      var lp = 0.5 * scale, lt = 0.5 * scale, decay = Math.exp(-1 / 30);
+      var perm = 0, tr = 0, acc = 0, last = 0, xs = [], ys = [];
+      for (var t = 0; t < SEC; t++) {
+        perm += lp * sv[t] + v.noise * xi[t];
+        tr = tr * decay + lt * sv[t];
+        acc += sv[t];
+        if ((t + 1) % L === 0) {
+          var obs = Math.round(perm + tr);
+          xs.push(acc); ys.push(obs - last);
+          last = obs; acc = 0;
+        }
+      }
+      var fit = MS.linreg(xs, ys);
+      var lo = MS.quantile(xs, 0.002), hi = MS.quantile(xs, 0.998);
+      var stride = Math.max(1, Math.ceil(xs.length / 600)), pts = [];
+      for (var i = 0; i < xs.length; i += stride) if (xs[i] >= lo && xs[i] <= hi) pts.push([xs[i], ys[i]]);
+      var line = function (slope, b) { return [[lo, b + slope * lo], [hi, b + slope * hi]]; };
+      return {
+        height: 320,
+        x: { label: 'Signed volume in interval (thousand shares)' },
+        y: { label: 'Mid change over interval (bps)' },
+        series: [
+          { name: 'Intervals', type: 'scatter', data: pts, color: 1, r: 2.5, opacity: 0.45 },
+          { name: 'OLS fit', data: line(fit.slope, fit.intercept), color: 2 },
+          { name: 'Immediate impact slope', data: line(lp + lt, 0), color: 'ink', dash: true },
+          { name: 'Permanent impact slope', data: line(lp, 0), color: 'muted', dash: true }
+        ],
+        readout: [
+          { label: 'Estimated λ', value: fit.slope.toFixed(3) + ' ± ' + (1.96 * fit.seSlope).toFixed(3) + ' bps / 1k sh' },
+          { label: 'R²', value: fit.r2.toFixed(2) },
+          { label: 'Intervals', value: MS.fmt.int(xs.length) }
+        ]
+      };
+    });
+  });
+  </script>
+  <p>Drag the interval from 1 second to 5 minutes. At 1 second the rounding of the mid to a 1 bp grid dominates and \(R^2\) drops sharply. Around 30 seconds the slope sits between the immediate and permanent values. At 5 minutes most of the transient impact has decayed within the interval and the estimate approaches the permanent slope, with fewer points and a wider confidence interval. Persistent signs matter too. Signed volume in one interval predicts signed volume in the next, so the decaying impact of the previous interval leaks into this one and biases the slope down. Any \(\lambda_K\) you report should come with its interval length and estimation window.</p>
+
+  <h3 id="ch04-proxies">Low-frequency liquidity proxies</h3>
+  <p>Intraday book data is not always available: long histories, new markets, OTC-like instruments, or a quick cross-sectional prior for a cost model. Several estimators recover liquidity from daily data. They are crude, but they are cheap, and they are useful as priors and sanity checks.</p>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Measure</th><th>Definition</th><th>Data</th><th>Use and caveats</th></tr></thead>
+      <tbody>
+        <tr><td>Amihud ILLIQ</td><td>\(\frac{1}{D}\sum_{d}\frac{|r_d|}{\text{DVol}_d}\)</td><td>daily returns, dollar volume</td><td>Price response per dollar traded. Good cross-sectional ranking (<a class="cite" href="#ref-amihud2002">Amihud 2002</a>). Units depend on currency and scale.</td></tr>
+        <tr><td>Roll</td><td>\(2\sqrt{-\Cov(\Delta p_t,\Delta p_{t-1})}\)</td><td>trade prices</td><td>Spread from bid–ask bounce (<a class="cite" href="#ref-roll1984">Roll 1984</a>, derived in <a href="#ch03">Chapter 3</a>). Undefined when the autocovariance is positive, which is common at daily frequency.</td></tr>
+        <tr><td>Corwin–Schultz</td><td>from two-day high/low ranges, see below</td><td>daily high, low</td><td>Uses the fact that highs are usually buys and lows usually sells (<a class="cite" href="#ref-corwin2012">Corwin &amp; Schultz 2012</a>). Set negative two-day estimates to zero before averaging.</td></tr>
+        <tr><td>Abdi–Ranaldo</td><td>from close and high–low midranges</td><td>daily close, high, low</td><td>Reported by its authors to track intraday effective spreads more closely than Corwin–Schultz (<a class="cite" href="#ref-abdi2017">Abdi &amp; Ranaldo 2017</a>).</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>The Corwin–Schultz estimator compares the variance of one-day and two-day high–low ranges. Volatility scales with the length of the window, but the spread component does not, so the difference isolates the spread. With \(H_t, L_t\) the daily high and low and \(H_{t,t+1}, L_{t,t+1}\) the high and low over the two days:</p>
+  \[ \beta=\sum_{j=0}^{1}\Big[\ln\tfrac{H_{t+j}}{L_{t+j}}\Big]^2,\quad \gamma=\Big[\ln\tfrac{H_{t,t+1}}{L_{t,t+1}}\Big]^2,\quad \alpha=\frac{\sqrt{2\beta}-\sqrt{\beta}}{3-2\sqrt2}-\sqrt{\frac{\gamma}{3-2\sqrt2}},\quad S=\frac{2(e^\alpha-1)}{1+e^\alpha}. \]
+  <p>All of these estimators are noisy at the daily level and need averaging over at least a month. Highs and lows printed in the opening auction or by erroneous trades contaminate them. None of them belongs in an intraday decision. Their place is in pre-trade cost priors for instruments without book data (<a href="#ch05">Chapter 5</a>) and in long-horizon research.</p>
+
+  <h3 id="ch04-resiliency">Depth and resiliency</h3>
+  <p>Spread says what the first share costs. Depth says how many shares you can trade before the price moves: the size at the touch \(q^b,q^a\), the cumulative size within \(k\) bps of the mid, or the full cost-to-trade curve obtained by walking the book (<a href="#ch02">Chapter 2</a>). <em>Resiliency</em> says how quickly spread and depth recover after a liquidity shock, and it matters directly for pacing. Hitting the book again before it has refilled pays a wider spread on thinner depth.</p>
+  <p>Resiliency is measured with an event study. Identify shocks, such as aggressive trades that clear the touch or consume more than a set fraction of the displayed depth, and align them at \(t=0\). Then average the spread (or depth) path across events and fit an exponential relaxation towards the pre-shock level \(\bar s\):</p>
+  \[ \E[s_t]-\bar s \;\approx\; (s_0-\bar s)\,e^{-t/\tau},\qquad t_{1/2}=\tau\ln 2. \]
+  <p>The fitted time constant has a direct use. A tactic that sweeps the book should wait on the order of one half-life before sweeping again, unless urgency justifies paying for the thinner book. The same quantity is the resilience parameter \(\rho=1/\tau\) of the Obizhaeva–Wang model in <a href="#ch06">Chapter 6</a>, where it determines the optimal mix of block and continuous trading. Condition the event study on the shock size and the time of day. Resiliency at the open and in the last minutes before the close differs from midday by large factors.</p>
+
+  <h3 id="ch04-toxicity">Toxicity measures and VPIN</h3>
+  <p>"Toxic" flow is flow that liquidity providers lose money against. The measures above already capture it after the fact: negative realized spreads, adverse markouts on passive fills. VPIN, the volume-synchronized probability of informed trading (<a class="cite" href="#ref-easley2012">Easley, López de Prado &amp; O'Hara 2012</a>), tries to measure it in real time from order-flow imbalance in volume time. Split the trade stream into buckets of equal volume \(V_{\text{bkt}}\). Estimate the buy and sell volume in each bucket \(\tau\) with bulk volume classification, \(V^B_\tau=\sum_{i\in\tau}V_i\,\Phi(\Delta P_i/\sigma_{\Delta P})\) and \(V^S_\tau=V_{\text{bkt}}-V^B_\tau\), where \(\Phi\) is the standard normal CDF and \(\Delta P_i\) are price changes over sub-intervals. Then average the absolute imbalance over the last \(n\) buckets:</p>
+  \[ \text{VPIN}\;=\;\frac{1}{n}\sum_{\tau=1}^{n}\frac{|V^B_\tau-V^S_\tau|}{V_{\text{bkt}}}. \]
+  <p>Treat VPIN as a descriptive measure of one-sidedness in recent flow. Its value as a predictor of volatility or liquidity crises is contested (<a class="cite" href="#ref-andersen2014">Andersen &amp; Bondarenko 2014</a>). Before using it to switch a tactic, test on your own data whether it predicts your markouts or fill rates beyond what spread, volatility and recent signed flow already predict. For an execution desk, the most direct toxicity measure is the markout curve of its own fills, segmented by venue and order type. It measures exactly the cost you care about.</p>
+
+  <h3 id="ch04-engineering">Engineering markouts at scale</h3>
+  <p>A markout pipeline joins every fill to the quote stream at several future instants. In pandas this is a sequence of as-of joins. The direction semantics are the part people get wrong. To find the mid prevailing at \(t+h\), shift each fill's timestamp <em>forward</em> by \(h\) (plus any latency offset), then take the last quote at or before that instant with a backward as-of join. Joining the original timestamps with <code>direction="forward"</code> returns the <em>next quote update</em> after the fill. In a quiet stock that update may come many seconds later, so its timestamp, and therefore your horizon, is random.</p>
+  <pre data-label="Python"><code class="language-python">import numpy as np
+import pandas as pd
+
+HORIZONS = {"1ms": "1ms", "100ms": "100ms", "1s": "1s", "10s": "10s", "60s": "60s", "300s": "300s"}
+
+def markouts(fills: pd.DataFrame, quotes: pd.DataFrame,
+             horizons=HORIZONS, latency: str = "0ms") -> pd.DataFrame:
+    """fills:  ts, symbol, side (+1/-1), px, qty, plus segment columns such as venue,
+               fill_type, parent_id (carried through; ts on the same clock as quotes)
+       quotes: ts, symbol, bid, ask                 (consolidated BBO, continuous session only)
+       Returns markouts in bps; positive = price moved in the fill's favour (Appendix A)."""
+    q = (quotes.assign(mid=0.5 * (quotes["bid"] + quotes["ask"]))
+               .loc[:, ["ts", "symbol", "mid"]]
+               .sort_values("ts"))
+    f = fills.sort_values("ts").reset_index(drop=True)
+    out = f.copy()
+
+    # Mid strictly before the fill: exclude quotes stamped at the same instant,
+    # which are often the book update caused by the fill itself.
+    m0 = pd.merge_asof(f[["ts", "symbol"]], q, on="ts", by="symbol",
+                       direction="backward", allow_exact_matches=False)
+    out["mid0"] = m0["mid"].to_numpy()
+
+    lat = pd.Timedelta(latency)
+    for name, h in horizons.items():
+        probe = f[["ts", "symbol"]].copy()
+        probe["ts"] = probe["ts"] + lat + pd.Timedelta(h)       # move forward in time...
+        mh = pd.merge_asof(probe, q, on="ts", by="symbol",
+                           direction="backward")                # ...take the mid prevailing then
+        mid_h = mh["mid"].to_numpy()
+        out[f"mo_{name}"] = out["side"] * (mid_h - out["px"]) / out["px"] * 1e4
+        out[f"mo_mid_{name}"] = out["side"] * (mid_h - out["mid0"]) / out["mid0"] * 1e4
+    return out
+
+def summarize(mo: pd.DataFrame, col: str, by: str = "venue") -> pd.DataFrame:
+    """Notional-weighted and equal-weighted means plus robust statistics per segment."""
+    mo = mo.assign(notional=mo["px"] * mo["qty"]).dropna(subset=[col])
+    def agg(g):
+        w = g["notional"]
+        return pd.Series({
+            "n": len(g),
+            "mean_ew": g[col].mean(),
+            "mean_nw": np.average(g[col], weights=w),
+            "median": g[col].median(),
+            "trim10": g[col].clip(*g[col].quantile([0.1, 0.9])).mean(),
+        })
+    return mo.groupby(by).apply(agg)</code></pre>
+  <div class="callout eng">
+    <p class="callout-title">Engineering note</p>
+    <ul>
+      <li><strong>One clock.</strong> Fill and quote timestamps must come from the same clock domain. Exchange matching-engine time on the fill and capture time on the quote differ by the feed latency, which shifts every sub-second markout. If you only have capture time for quotes, stamp fills with capture time too (drop-copy arrival) and document it.</li>
+      <li><strong>Latency offset.</strong> A markout at \(h\) smaller than your reaction latency measures something you could not have acted on. Report horizons from the latency floor upwards, or pass the offset explicitly as above.</li>
+      <li><strong>Session boundaries.</strong> Build the quote table from the continuous session only. Set a markout to missing when \(t+h\) crosses a halt, an auction or the close. Otherwise a fill at 15:59:30 with a 5-minute horizon gets marked to the closing auction price.</li>
+      <li><strong>Event time.</strong> Clock-time horizons mix quiet and busy periods. Event-time horizons (the mid after the next \(k\) trades or \(k\) mid changes) normalize for activity and are better for comparing tactics across stocks. Clock time is what P&amp;L experiences. Compute both.</li>
+      <li><strong>Scale.</strong> At tens of millions of fills, sort once by timestamp, partition by date and symbol, and run the as-of joins per partition (Polars <code>join_asof</code> or kdb+ <code>aj</code> are much faster than pandas). Store markouts as columns of the fill table so that every downstream report uses the same numbers.</li>
+    </ul>
+  </div>
+  <div class="callout pitfall">
+    <p class="callout-title">Pitfall</p>
+    <ul>
+      <li><strong>Marking to the last trade.</strong> Using the last trade price instead of the mid adds bid–ask bounce: a fill at the ask followed by a print at the bid looks like an adverse move of a full spread.</li>
+      <li><strong>Mixing feeds.</strong> Marking venue fills against the consolidated SIP quote while your router saw direct feeds creates spurious negative short-horizon markouts on exactly the fills where the SIP was stale.</li>
+      <li><strong>Survivorship.</strong> Markouts exist only for fills. Orders that were cancelled because the price ran away never appear, so passive markouts understate the true cost of posting. <a href="#ch10">Chapter 10</a> treats the unfilled side.</li>
+    </ul>
+  </div>
+
+  <div class="takeaways">
+    <h4>Takeaways</h4>
+    <ul>
+      <li>Effective spread is what a taker paid. It splits exactly into realized spread (kept by the provider) and price impact (lost to information), at every horizon.</li>
+      <li>Markouts are the per-fill workhorse. Passive fills start positive and turn negative within seconds because fills are conditional on adverse moves, which is why posting is worth less than the half-spread.</li>
+      <li>Markout noise grows like \(\sigma\sqrt{h}\). Comparing venues at 0.5 bps resolution takes thousands of fills per venue, and more once fills are clustered.</li>
+      <li>Kyle's λ is horizon-dependent because impact is partly transient and prices are discrete. Always report it with its interval length.</li>
+      <li>Most markout bugs are join bugs: shift forward, join backward, exclude same-timestamp quotes, keep one clock and respect session boundaries.</li>
+    </ul>
+  </div>
+</section>

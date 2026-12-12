@@ -1,0 +1,299 @@
+<section class="chapter" id="ch02" data-num="02" data-short="The limit order book">
+  <header class="ch-head">
+    <p class="eyebrow"><span class="ch-num">Chapter 02</span><span>Market mechanics</span></p>
+    <h2>The limit order book</h2>
+    <p class="lede">Every child order your algorithm sends meets a matching engine, a queue and a fee schedule. The mechanics of the limit order book decide what the spread costs, how far a large order walks the book, whether a passive order ever fills, and what it costs to route between venues. This chapter covers the book itself, the order types and priority rules that act on it, how tick size shapes queues, the fragmented venue landscape with its fees and auctions, and how to rebuild the book correctly from exchange messages.</p>
+  </header>
+
+  <h3 id="ch02-anatomy">Anatomy of a book</h3>
+  <p>A limit order book is two sorted lists of resting orders. Buy orders (bids) are sorted by decreasing price and sell orders (asks or offers) by increasing price. The best bid \(b_t\) and best ask \(a_t\) define the <em>touch</em>. From them come the quantities every later chapter uses:</p>
+  \[ m_t = \frac{a_t + b_t}{2}, \qquad s_t = a_t - b_t, \qquad s_t^{\text{bps}} = \frac{a_t-b_t}{m_t}\times 10^4, \qquad s_t^{\text{ticks}} = \frac{a_t-b_t}{\delta}, \]
+  <p>where \(\delta\) is the tick size. The sizes \(q^b\) and \(q^a\) at the touch, and the depth at each level behind it, describe how much can trade before the price moves. A <em>level</em> is one price; the <em>depth profile</em> is size as a function of distance from the mid. Empirically, average depth is often hump-shaped: thin at the touch, larger a few ticks away, thinning again deep in the book (<a class="cite" href="#ref-gould2013">Gould et al. 2013</a>; <a class="cite" href="#ref-bouchaud2018">Bouchaud et al. 2018</a>).</p>
+  <figure class="fig" id="fig-2-1">
+    <div class="chart" id="chart-2-1"></div>
+    <figcaption><b>Figure 2.1</b> Illustrative depth snapshot of a $50 stock with a one-cent tick (2 bps). The spread is one tick, 49.99 bid and 50.00 ask, so the mid sits between two valid prices. Sizes are simulated from a hump-shaped profile \(Q_k \propto k^{0.8}e^{-k/5}\) with ±30% noise.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    var rng = MS.rng(21), tick = 0.01, bids = [], asks = [];
+    function size(k) { return Math.round((300 + 1500 * Math.pow(k + 1, 0.8) * Math.exp(-k / 5)) * (0.7 + 0.6 * rng())); }
+    for (var k = 0; k < 12; k++) {
+      bids.push([+(49.99 - k * tick).toFixed(2), size(k)]);
+      asks.push([+(50.00 + k * tick).toFixed(2), size(k)]);
+    }
+    MS.chart('#chart-2-1', {
+      height: 260,
+      x: { label: 'Price ($)', format: function (p) { return p.toFixed(2); } },
+      y: { label: 'Shares resting at level', format: function (v) { return MS.fmt.si(v); }, tooltipFormat: function (v) { return MS.fmt.int(v) + ' sh'; } },
+      series: [
+        { name: 'Bids', type: 'bar', data: bids, barWidth: tick, color: 'bid' },
+        { name: 'Asks', type: 'bar', data: asks, barWidth: tick, color: 'ask' }
+      ],
+      annotations: [{ type: 'vline', x: 49.995, label: 'mid 49.995' }]
+    });
+  });
+  </script>
+
+  <h3 id="ch02-orders">Order types</h3>
+  <p>Exchanges offer dozens of order types, and their names differ by venue. Almost all are combinations of a few attributes: a limit price or none, a time in force, display behaviour, and pegging. The types below are the ones execution algorithms use every day.</p>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Type</th><th>Behaviour</th><th>Typical use in an execution algo</th><th>Main risk</th></tr></thead>
+      <tbody>
+        <tr><td>Limit (day / GTC)</td><td>Rests at its price until filled or cancelled</td><td>Passive child orders that earn the spread</td><td>Non-fill; adverse selection when it does fill</td></tr>
+        <tr><td>Market</td><td>Executes immediately against the book at any price</td><td>Rare in algos; replaced by marketable limits</td><td>Unbounded slippage in a thin book</td></tr>
+        <tr><td>Marketable limit, IOC</td><td>Executes what it can up to its limit, cancels the rest</td><td>Aggressive child orders and sweeps</td><td>Partial fills; signals intent when it misses</td></tr>
+        <tr><td>FOK</td><td>All or nothing, immediately</td><td>Taking a known displayed size without leaving residue</td><td>Higher miss rate than IOC</td></tr>
+        <tr><td>Post-only (add-liquidity-only)</td><td>Rejected or repriced if it would take liquidity</td><td>Guaranteeing maker fees and passive status</td><td>Reprice or reject in fast markets</td></tr>
+        <tr><td>Hidden, reserve, iceberg</td><td>Fully or partly undisplayed; displayed tranche refreshes</td><td>Working size without showing it</td><td>Loses priority to displayed orders at the same price</td></tr>
+        <tr><td>Midpoint peg</td><td>Pegs to the mid, usually undisplayed</td><td>Price improvement of half the spread; dark interaction</td><td>Fills when the mid is about to move against you</td></tr>
+        <tr><td>Primary / market peg</td><td>Pegs to the same-side or opposite-side best price</td><td>Staying at the touch without cancel/replace traffic</td><td>Re-pegging can reset queue priority</td></tr>
+        <tr><td>MOC / LOC</td><td>Participates in the closing auction, at market or with a limit</td><td>Close-benchmarked orders, end-of-day completion</td><td>Cut-off times; imbalance moves the closing price</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>Two points recur in later chapters. A marketable order pays the half-spread plus any walk through the book, and its cost is known at once. A passive order may earn the half-spread, but its fill is uncertain and is correlated with the price moving against it. That trade-off is the subject of <a href="#ch10">Chapter 10</a>.</p>
+
+  <h3 id="ch02-priority">Matching and priority</h3>
+  <p>When an incoming order crosses resting orders, the matching engine must decide who trades. Price always comes first: better-priced orders fill before worse ones. Among orders at the same price, venues use one of a few allocation rules.</p>
+  <ul>
+    <li><strong>Price–time (FIFO).</strong> The order that arrived first fills first. This is the rule on almost all equity exchanges. Displayed orders usually rank ahead of hidden orders at the same price. Reducing an order's size usually keeps its place; changing its price, or increasing its size, sends it to the back of the queue.</li>
+    <li><strong>Pro-rata.</strong> An incoming quantity \(q\) is split across resting orders in proportion to size, \(\text{fill}_i = \lfloor q\, Q_i / \sum_j Q_j \rfloor\), with rules for rounding and leftovers. Some interest-rate futures and options books use pro-rata or hybrid algorithms: FIFO for a top-priority order or a fixed percentage, pro-rata for the rest, sometimes with a minimum allocation (<a class="cite" href="#ref-cme">CME Group</a>).</li>
+  </ul>
+  <p>The rule changes optimal behaviour. Under FIFO the value of a passive order depends on its queue position, so the algorithm should join early and avoid needless replaces (<a class="cite" href="#ref-moallemi2016">Moallemi &amp; Yuan 2016</a>). Under pro-rata, position matters less and size matters more, which gives participants an incentive to oversize resting orders and cancel the excess after a fill. An algorithm that ports FIFO logic to a pro-rata book, or the reverse, leaves money on the table (<a href="#ch12">Chapter 12</a>).</p>
+
+  <h3 id="ch02-tick">Tick size: large-tick and small-tick assets</h3>
+  <p>The tick \(\delta\) is the minimum price increment. Its size relative to the natural spread of the asset splits instruments into two regimes, and the distinction drives tactics more than almost any other property.</p>
+  <ul>
+    <li><strong>Large-tick assets.</strong> The spread is one tick almost all the time, because the tick is wider than the spread market makers would otherwise quote. Queues at the touch are long, often many times the typical trade size. The mid moves only when a whole queue is depleted, so price changes are rare, discrete events. Queue position is valuable, and passive fills are slow. Low-priced stocks and many futures contracts are in this regime.</li>
+    <li><strong>Small-tick assets.</strong> The spread spans several ticks and fluctuates. Queues are short, the mid moves often, and joining the queue is cheap but carries little priority value. High-priced stocks are typically small-tick: a one-cent tick is 0.2 bps on a $500 stock.</li>
+  </ul>
+  <p>A practical measure of how constrained an asset is by its tick comes from mid-price dynamics. Count, over a day, the mid moves that continue in the direction of the previous move (\(N_c\)) and those that reverse it (\(N_a\)). <a class="cite" href="#ref-dayri2015">Dayri &amp; Rosenbaum 2015</a> use the ratio</p>
+  \[ \eta = \frac{N_c}{2N_a}. \]
+  <p>A small \(\eta\) means that prices bounce back and forth between neighbouring ticks, the signature of a tick that is too large for the asset. A value near \(1/2\) means that the tick barely constrains price formation.</p>
+  <div class="callout key">
+    <p class="callout-title">Regulation · tick sizes and access fees (status as of Dec 2026)</p>
+    <ul>
+      <li><strong>US equities.</strong> Rule 612 of Regulation NMS sets a minimum quoting increment of $0.01 for stocks priced at $1.00 or more. In 2024 the SEC adopted a $0.005 increment for tick-constrained stocks, those whose time-weighted average quoted spread is $0.015 or less. The same release cut the Rule 610 access-fee cap for protected quotations from 30 mils ($0.0030) to 10 mils ($0.0010) per share, and adds better-priced odd-lot information to consolidated data. Compliance dates have been extended by exemptive orders, so <strong>verify current status</strong> (<a class="cite" href="#ref-sec2024tick">SEC 2024</a>).</li>
+      <li><strong>Order protection.</strong> Rule 611 requires trading centers to prevent trade-throughs of protected quotations, the displayed, automated top-of-book quotes of exchanges. An intermarket sweep order (ISO) lets a router take several venues at once while meeting this obligation itself.</li>
+      <li><strong>EU and UK.</strong> MiFID II sets tick sizes by price band and liquidity band, so liquid stocks get finer ticks. It capped dark trading under its reference-price waiver with the double volume cap (4% per venue and 8% across venues, per stock, over a rolling 12 months). The 2024 MiFIR review reshaped that regime.</li>
+    </ul>
+  </div>
+
+  <h3 id="ch02-venues">Fragmentation, fees and auctions</h3>
+  <p>A US stock trades on more than a dozen exchanges, dozens of alternative trading systems (ATSs, including dark pools) and with wholesalers that internalize retail flow. European stocks trade on the primary exchange, multilateral trading facilities, periodic auction books and systematic internalisers (SIs). The best price is spread across venues, so "the book" an algorithm sees is an aggregation of venue books arriving over different feeds with different delays (<a href="#ch11">Chapter 11</a>).</p>
+  <h4>Maker–taker and inverted pricing</h4>
+  <p>Most US exchanges charge the liquidity taker a fee and pay the liquidity maker a rebate (<em>maker–taker</em>). Inverted (<em>taker–maker</em>) venues do the reverse: they charge to post and pay to take. With fee \(f\) and rebate \(r\) per share, the economic price of a buy is</p>
+  \[ p^{\text{net}}_{\text{take}} = a_t + f, \qquad p^{\text{net}}_{\text{post}} = b_t - r . \]
+  <p>At typical levels of $0.0030 to take and $0.0020 to post, on a $20 stock the fee is 1.5 bps and the rebate 1.0 bp, comparable to a one-cent spread of 5 bps. Fees therefore shift the balance between passive and aggressive tactics. They also shift queues: on an inverted venue posting costs money, so queues are shorter and a passive order fills sooner, but the fills that do happen tend to be more adversely selected. <a class="cite" href="#ref-battalio2016">Battalio et al. 2016</a> show that routing limit orders to maximize rebates lowers their execution quality.</p>
+  <h4>Auctions</h4>
+  <p>Call auctions accumulate orders and cross them at a single price that maximizes executed volume. The opening auction sets the official open. The closing auction is the largest single liquidity event of the day in most equity markets: in US stocks it accounts for about 7.5% of daily volume, driven largely by index funds and rebalancing (<a class="cite" href="#ref-bogousslavsky2023">Bogousslavsky &amp; Muravyev 2023</a>). Exchanges publish order imbalances before the cross, and market-on-close orders have cut-off times. Volatility auctions follow trading halts: US limit-up/limit-down pauses, and dynamic and static circuit breakers in Europe. Some European venues also run frequent <em>periodic auctions</em> throughout the day. For execution, auctions are a chance to trade size at a single price with no spread, at the cost of exposure to the auction's own imbalance (<a href="#ch08">Chapter 8</a>).</p>
+
+  <h3 id="ch02-walk">Walking the book</h3>
+  <p>A marketable buy of size \(q\) consumes ask levels \(a_1 \lt a_2 \lt \dots\) with sizes \(Q_1, Q_2, \dots\) until it is filled. With \(D_k=\sum_{j\le k} Q_j\) the cumulative depth, the number of shares taken at level \(k\) is \(\min\bigl(Q_k, (q-D_{k-1})^+\bigr)\), and the average fill price is</p>
+  \[ \bar p(q) = \frac{1}{q}\sum_{k\ge 1} a_k \min\bigl(Q_k,\,(q-D_{k-1})^+\bigr). \]
+  <p>The total cost relative to the mid, \(C(q) = q\,(\bar p(q) - m)\), is piecewise linear and convex in \(q\): each extra share costs at least as much as the previous one. The cost per share starts at the half-spread and rises as the order eats through levels. Its growth rate depends on the shape of the depth profile. Suppose depth grows with distance as \(Q_k = Q_1 k^{\beta}\). Approximating sums by integrals, the cumulative depth through level \(n\) is \(D(n)\approx Q_1 n^{\beta+1}/(\beta+1)\), so an order of size \(q\) reaches level</p>
+  \[ n(q) \approx \left(\frac{(\beta+1)\,q}{Q_1}\right)^{1/(\beta+1)}, \qquad \bar p(q) - m \;\approx\; \frac{s}{2} + \delta\,\frac{\beta+1}{\beta+2}\,n(q). \]
+  <p>A flat book (\(\beta=0\)) gives a cost that grows linearly in \(q\). A book whose depth grows linearly away from the mid (\(\beta = 1\)) gives a cost that grows like \(\sqrt q\). That is the same square-root shape that appears for large metaorders in <a href="#ch05">Chapter 5</a>, where it comes from a <em>latent</em> book of orders that are not yet posted.</p>
+  <figure class="fig" id="fig-2-2">
+    <div class="controls" id="ctl-2-2"></div>
+    <div class="chart" id="chart-2-2"></div>
+    <figcaption><b>Figure 2.2</b> Immediate cost of a marketable buy that walks a static book. Simulated book: mid 49.995, one-cent tick, ask level \(k\) holds \(Q_1 k^\beta\) shares, 400 levels shown. The point marks the order size selected above. The dashed curve is the continuous approximation in the text. This is only the immediate cost: real books refill after a sweep, hold hidden liquidity, and react to the trade, which <a href="#ch05">Chapters 5</a> and <a href="#ch06">6</a> model.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    var MID = 49.995, A1 = 50.00, TICK = 0.01, K = 400;
+    function walk(q, Q1, beta) {
+      var left = q, notional = 0, k = 0, last = A1;
+      for (k = 1; k <= K && left > 0; k++) {
+        var px = A1 + (k - 1) * TICK, take = Math.min(left, Q1 * Math.pow(k, beta));
+        notional += take * px; left -= take; last = px;
+      }
+      if (left > 1e-9) return null;
+      return { avg: notional / q, last: last, levels: k - 1 };
+    }
+    var bps = function (p) { return (p - MID) / MID * 1e4; };
+    MS.interactive('#chart-2-2', '#ctl-2-2', [
+      { key: 'q', label: 'Order size, shares', min: 100, max: 1000000, value: 20000, log: true, step: 0.02, fmt: function (v) { return MS.fmt.si(Math.round(v)); } },
+      { key: 'Q1', label: 'Depth at best ask, shares', min: 200, max: 20000, value: 2000, log: true, step: 0.02, fmt: function (v) { return MS.fmt.si(Math.round(v)); } },
+      { key: 'beta', label: 'Depth growth with distance β', min: 0, max: 1.5, step: 0.1, value: 0.5, fmt: function (v) { return v.toFixed(1); } }
+    ], function (v) {
+      var total = 0;
+      for (var k = 1; k <= K; k++) total += v.Q1 * Math.pow(k, v.beta);
+      var avg = [], worst = [], approx = [];
+      MS.logspace(100, 1e6, 90).forEach(function (q) {
+        if (q > total) return;
+        var w = walk(q, v.Q1, v.beta);
+        if (!w) return;
+        avg.push([q, bps(w.avg)]); worst.push([q, bps(w.last)]);
+        var n = Math.pow((v.beta + 1) * q / v.Q1, 1 / (v.beta + 1));
+        approx.push([q, bps(A1) + TICK * (v.beta + 1) / (v.beta + 2) * n / MID * 1e4]);
+      });
+      var sel = v.q <= total ? walk(v.q, v.Q1, v.beta) : null;
+      return {
+        height: 320,
+        x: { label: 'Order size (shares, log scale)', type: 'log', domain: [100, 1e6], format: function (q) { return MS.fmt.si(q); } },
+        y: { label: 'Cost vs mid (bps)', zero: true },
+        series: [
+          { name: 'Average fill vs mid', data: avg, color: 'buy', label: 'end' },
+          { name: 'Last level touched vs mid', data: worst, color: 3, label: 'end' },
+          { name: 'Continuous approximation', data: approx, color: 'ink', dash: true }
+        ],
+        annotations: sel ? [{ type: 'point', x: v.q, y: bps(sel.avg), label: bps(sel.avg).toFixed(1) + ' bps', color: 'ink' }] : [],
+        readout: sel ? [
+          { label: 'Levels consumed', value: String(sel.levels) },
+          { label: 'Average cost', value: bps(sel.avg).toFixed(1) + ' bps' },
+          { label: 'Worst level', value: bps(sel.last).toFixed(1) + ' bps' },
+          { label: 'Notional', value: MS.fmt.money(v.q * sel.avg) }
+        ] : [
+          { label: 'Order size', value: 'exceeds the ' + MS.fmt.si(Math.round(total)) + ' shares shown' }
+        ]
+      };
+    });
+  });
+  </script>
+  <p>Two practical lessons follow. First, the displayed book is a poor guide to the cost of large orders: no real algorithm sweeps 50 levels, and the book visible after the first few levels is not the liquidity that will be there when you need it. Second, the curvature near the touch is what matters for child orders. Most child orders are sized to take only the first level or two, where the cost is close to the half-spread, and the schedule (<a href="#ch07">Chapter 7</a>) spreads the rest over time.</p>
+
+  <h3 id="ch02-intraday">Intraday patterns</h3>
+  <p>Liquidity is not stationary over the day. In most equity markets volume is U-shaped, with heavy trading after the open and a stronger concentration into the close, topped by the closing auction. Spreads are widest just after the open, when uncertainty about the overnight information is highest, and narrow through the day. Volatility is high at the open and rises again into the close. Scheduling (<a href="#ch08">Chapter 8</a>) and cost models (<a href="#ch05">Chapter 5</a>) must use these curves, or they mis-estimate both liquidity and risk by large factors in the first and last half hours.</p>
+  <figure class="fig" id="fig-2-3">
+    <div class="chart" id="chart-2-3a"></div>
+    <div class="chart" id="chart-2-3b"></div>
+    <figcaption><b>Figure 2.3</b> Illustrative intraday profiles for a liquid US stock, simulated. Top: share of daily volume per 5-minute bucket, U-shaped, with a closing auction of 7.5% of daily volume in line with <a class="cite" href="#ref-bogousslavsky2023">Bogousslavsky &amp; Muravyev 2023</a>. Bottom: quoted spread and 5-minute return volatility, both in bps. The two panels are separate charts because they measure different quantities.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    var rng = MS.rng(5), vol = [], spr = [], vty = [], raw = [], tot = 0;
+    function clock(t) { var m = 570 + Math.round(t), h = Math.floor(m / 60), mm = m % 60; return h + ':' + (mm < 10 ? '0' : '') + mm; }
+    for (var b = 0; b < 78; b++) {
+      var t = b * 5 + 2.5;
+      var w = (0.65 + 1.9 * Math.exp(-t / 22) + 1.1 * Math.exp(-(390 - t) / 28)) * (0.85 + 0.3 * rng());
+      raw.push(w); tot += w;
+      spr.push([t, (1.5 + 4.5 * Math.exp(-t / 15)) * (0.92 + 0.16 * rng())]);
+      vty.push([t, (8 + 20 * Math.exp(-t / 25) + 5 * Math.exp(-(390 - t) / 20)) * (0.85 + 0.3 * rng())]);
+    }
+    raw.forEach(function (w, b) { vol.push([b * 5 + 2.5, w / tot * 92.5]); });
+    var ticks = [0, 60, 120, 180, 240, 300, 360];
+    MS.chart('#chart-2-3a', {
+      height: 230,
+      x: { domain: [0, 400], format: clock, tickValues: ticks },
+      y: { label: '% of daily volume per 5 min', format: function (v) { return v.toFixed(1); }, tooltipFormat: function (v) { return v.toFixed(2) + '%'; } },
+      series: [
+        { name: 'Continuous trading', type: 'bar', data: vol, barWidth: 5, color: 1 },
+        { name: 'Closing auction', type: 'bar', data: [[395, 7.5]], barWidth: 5, color: 3 }
+      ]
+    });
+    MS.chart('#chart-2-3b', {
+      height: 230,
+      x: { label: 'Time of day', domain: [0, 400], format: clock, tickValues: ticks },
+      y: { label: 'bps', zero: true },
+      series: [
+        { name: 'Quoted spread', data: spr, color: 1, label: 'end' },
+        { name: '5-min volatility', data: vty, color: 2, label: 'end' }
+      ]
+    });
+  });
+  </script>
+
+  <h3 id="ch02-messages">From messages to a book</h3>
+  <p>Everything above assumes you know the book. In production you rebuild it from a stream of exchange messages, and the details decide whether your queue positions, imbalance signals and markouts are right. Exchanges publish two kinds of depth feed:</p>
+  <ul>
+    <li><strong>Market-by-order (MBO)</strong> feeds, such as Nasdaq TotalView-ITCH or CME MDP 3.0 MBO, publish every order event with an order id. You can reconstruct each queue in priority order and know where your own order sits.</li>
+    <li><strong>Market-by-price (MBP)</strong> feeds publish only aggregate size per price level, often for the top few levels. Queue position then has to be estimated from changes in level size (<a href="#ch10">Chapter 10</a>).</li>
+  </ul>
+  <p>An ITCH-style MBO feed carries a small set of message types: <em>add</em> (a new resting order), <em>executed</em> (a resting order traded, fully or partly), <em>cancel</em> (partial size reduction), <em>delete</em> (order removed), <em>replace</em> (order removed and re-added with a new id, price or size, losing priority), and trade messages for executions against hidden orders that never appeared in the book. Every message carries a sequence number. A gap means the book is wrong from that point on.</p>
+  <pre data-label="Python"><code class="language-python">from collections import OrderedDict
+from sortedcontainers import SortedDict   # pip install sortedcontainers
+
+class GapDetected(Exception):
+    pass
+
+class MBOBook:
+    """Order-level book for one instrument on one venue, from ITCH-style messages.
+    Prices are integers in ticks (never floats as dict keys)."""
+
+    def __init__(self):
+        self.orders = {}                                   # order id -> (side, price)
+        self.levels = {"B": SortedDict(), "S": SortedDict()}  # price -> OrderedDict(id -> qty), FIFO
+        self.next_seq = None
+        self.stale = False
+
+    def on_message(self, m):
+        if self.next_seq is not None and m["seq"] != self.next_seq:
+            self.stale = True                              # stop trading on this book
+            raise GapDetected((self.next_seq, m["seq"]))   # request retransmit or reload a snapshot
+        self.next_seq = m["seq"] + 1
+        kind = m["type"]
+        if kind == "A":                                    # add
+            self._add(m["id"], m["side"], m["px"], m["qty"])
+        elif kind in ("E", "X"):                           # executed / partial cancel
+            self._reduce(m["id"], m["qty"])
+        elif kind == "D":                                  # delete
+            self._remove(m["id"])
+        elif kind == "U":                                  # replace: new id, back of the queue
+            side, _ = self.orders[m["old_id"]]
+            self._remove(m["old_id"])
+            self._add(m["id"], side, m["px"], m["qty"])
+        # "P" (trade against a hidden order) changes no displayed level; record it as a trade
+
+    def _add(self, oid, side, px, qty):
+        self.orders[oid] = (side, px)
+        self.levels[side].setdefault(px, OrderedDict())[oid] = qty
+
+    def _reduce(self, oid, qty):
+        side, px = self.orders[oid]
+        level = self.levels[side][px]
+        level[oid] -= qty
+        if level[oid] <= 0:
+            self._remove(oid)
+
+    def _remove(self, oid):
+        side, px = self.orders.pop(oid)
+        level = self.levels[side][px]
+        del level[oid]
+        if not level:
+            del self.levels[side][px]
+
+    def best(self, side):
+        lv = self.levels[side]
+        if not lv:
+            return None
+        px, queue = lv.peekitem(-1) if side == "B" else lv.peekitem(0)
+        return px, sum(queue.values())
+
+    def queue_ahead(self, oid):
+        """Shares ahead of order `oid` at its price level (exact only with MBO data)."""
+        side, px = self.orders[oid]
+        ahead = 0
+        for other, qty in self.levels[side][px].items():
+            if other == oid:
+                return ahead
+            ahead += qty
+</code></pre>
+  <div class="callout eng">
+    <p class="callout-title">Engineering note · book building in production</p>
+    <ul>
+      <li><strong>Integer prices.</strong> Feeds encode prices as integers with implied decimals. Keep them as integers in ticks end to end. Float keys produce phantom levels such as 49.99000000001.</li>
+      <li><strong>Sequence gaps.</strong> Feeds such as MoldUDP64 number every message. On a gap, mark the book stale, stop tactics that depend on it, and recover by retransmission request or by reloading a snapshot and replaying. Log every gap with its duration: silent gaps are the most common source of bad queue estimates and wrong markouts.</li>
+      <li><strong>Locked and crossed markets.</strong> Within one venue the book cannot cross. Across venues, an aggregated book built from feeds with different latencies can show a bid at or above another venue's ask for a few microseconds. Represent the state explicitly (locked, crossed) instead of computing a zero or negative spread, and exclude those instants from spread and imbalance statistics.</li>
+      <li><strong>Odd lots.</strong> Orders below a round lot are not protected quotes and historically did not set the consolidated NBBO, yet they can rest inside it, especially in high-priced stocks. Direct feeds show them; build features from the direct-feed book.</li>
+      <li><strong>SIP versus direct feeds.</strong> The consolidated SIP feed arrives later than direct exchange feeds, by tens to hundreds of microseconds depending on location. A strategy that reacts on SIP data trades against stale prices. Research that uses SIP quotes to judge fills produced from direct feeds mis-measures markouts.</li>
+      <li><strong>Timestamps.</strong> Store the exchange matching-engine timestamp and your own receive timestamp for every message. The first orders events correctly within a venue. The second is what your system actually knew, and what a backtest must use (<a href="#ch15">Chapter 15</a>).</li>
+    </ul>
+  </div>
+  <div class="callout pitfall">
+    <p class="callout-title">Pitfall · venue-specific semantics</p>
+    <p>Replace and modify semantics differ by venue. On some, a size reduction keeps priority and a size increase loses it. On others, any modify loses it. Hidden and reserve orders change priority rules at a price level. Pegged orders may re-enter the queue each time the reference price moves. A book builder or queue model that assumes one venue's rules for all venues produces queue positions that are confidently wrong. Encode the rules per venue and test each against the venue's certification scripts.</p>
+  </div>
+
+  <div class="takeaways">
+    <h4>Takeaways</h4>
+    <ul>
+      <li>The touch (bid, ask, sizes) and the depth profile define the immediate cost of trading. The cost of a marketable order is convex in its size.</li>
+      <li>Priority rules decide what a passive order is worth: queue position under FIFO, size under pro-rata.</li>
+      <li>Large-tick assets have a spread pinned at one tick, long queues and discrete price moves. Small-tick assets have wide, fluctuating spreads and short queues. Tactics differ between the two.</li>
+      <li>Fees, rebates and auctions change the net price and the available liquidity. Evaluate fills net of fees, and treat the closing auction as a liquidity source with its own risk.</li>
+      <li>Build books from MBO data with integer prices, sequence-gap handling, explicit locked/crossed states and venue-specific priority rules.</li>
+    </ul>
+  </div>
+</section>

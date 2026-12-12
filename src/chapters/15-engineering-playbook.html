@@ -1,0 +1,464 @@
+<section class="chapter" id="ch15" data-num="15" data-short="Engineering playbook">
+  <header class="ch-head">
+    <p class="eyebrow"><span class="ch-num">Chapter 15</span><span>Production</span></p>
+    <h2>Engineering playbook: data, clocks, architecture and guardrails</h2>
+    <p class="lede">Every model in this handbook is fed by data that someone captured, timestamped, joined and stored. Every decision it makes is carried out by a system that someone has to monitor and be able to stop. In practice most slippage regressions come from this plumbing rather than the mathematics: a stale quote joined to a fill, a clock drifting by a millisecond, a parameter file that changed without a version bump, or a guardrail that was never wired up. This chapter collects the engineering practices that keep the research honest and the production system safe.</p>
+  </header>
+
+  <h3 id="ch15-data">Market data: what you record decides what you can learn</h3>
+  <p>Two granularities of order-book data matter, and they answer different questions.</p>
+  <ul>
+    <li><strong>Market-by-order (MBO)</strong> feeds publish every order event (add, modify, cancel, execute) with an order identifier. Nasdaq TotalView-ITCH is the classic equity example, and CME MDP 3.0 offers an MBO view for futures and options. MBO is what you need for queue position, for virtual-order replay (Chapter 14) and for the fill models of Chapter 10.</li>
+    <li><strong>Market-by-price (MBP)</strong> feeds publish aggregated size per price level. They are smaller and simpler, and enough for spreads, depth, imbalance and OFI (Chapter 9). They cannot tell you which orders cancelled, so queue position becomes an assumption.</li>
+  </ul>
+  <p>In US equities the consolidated SIP feeds publish the regulatory NBBO and the trade tape. Direct exchange feeds reach a co-located consumer earlier and carry more detail, so many firms build their own consolidated book from direct feeds and keep the SIP for reconciliation and regulatory comparisons. Options data is its own capacity problem: OPRA carries every US listed option quote and is among the highest-rate feeds in any market. Size network, capture and storage for its peaks, not its averages.</p>
+
+  <h4>Timestamps and clocks</h4>
+  <p>A single market event can carry four or more times, and slippage analysis needs to know which one it is using.</p>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Timestamp</th><th>Set by</th><th>Use it for</th></tr></thead>
+      <tbody>
+        <tr><td>Matching (transaction) time</td><td>Venue matching engine</td><td>Ordering events within a venue; regulatory reporting</td></tr>
+        <tr><td>Sending time</td><td>Venue gateway or publisher</td><td>Measuring venue-side publication delay</td></tr>
+        <tr><td>Capture time</td><td>Your NIC (hardware timestamp) or capture appliance</td><td>Joining across venues; what your system could know, and when</td></tr>
+        <tr><td>Application time</td><td>Your process when it handles the event</td><td>Internal latency budgets (Figure 15.2)</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>Capture time is the right clock for counterfactual questions ("what did the strategy see when it decided?"), because it includes the network and feed-handler delay that the strategy actually experienced. Discipline it with the Precision Time Protocol (<a class="cite" href="#ref-ieee1588">IEEE 1588</a>) from a GNSS-disciplined grandmaster, and timestamp in NIC hardware, not in software after a kernel hop. In the EU, MiFID II RTS 25 (<a class="cite" href="#ref-rts25">RTS 25</a>) sets clock accuracy requirements by activity. For high-frequency algorithmic trading the maximum divergence from UTC is 100 µs with 1 µs granularity or better, and for other algorithmic trading it is 1 ms, with looser limits for voice and manual trading. See the RTS 25 table for the full set of activity types. Log the measured clock offset continuously, so that any analysis can exclude periods when the clock was out of tolerance.</p>
+
+  <h4>Storage and joins</h4>
+  <p>Store normalized events in a columnar format (Parquet or Arrow), partitioned by date and venue and sorted by symbol and sequence number. Keep the raw packet captures as well, because a normalization bug found in six months can only be fixed by re-decoding. Nearly every analysis in this handbook starts with an <em>as-of join</em>: for each fill, find the latest quote that existed strictly before a reference time. Two details decide whether the join is honest. The reference time should be the decision time minus the feed latency, so the strategy only "sees" what it could have seen. The match must be strictly earlier (no exact matches), because a quote stamped at the same microsecond as your fill is often the quote your fill created.</p>
+  <pre data-label="Python"><code class="language-python">import pandas as pd
+
+def attach_quotes_and_markouts(fills: pd.DataFrame, quotes: pd.DataFrame,
+                               feed_latency="250us", horizons=("1s", "10s", "60s")) -> pd.DataFrame:
+    """fills: ts, symbol, side (+1 buy / -1 sell), price, qty.  quotes: ts, symbol, bid, ask.
+    Returns fills with the prevailing pre-trade quote and markouts in bps
+    (positive = price moved in the trade's favour, as in Appendix A)."""
+    q = quotes.sort_values("ts").assign(mid=lambda d: (d.bid + d.ask) / 2)
+    f = fills.assign(ts_seen=fills.ts - pd.Timedelta(feed_latency)).sort_values("ts_seen")
+    # quote the strategy could have seen: strictly before (fill time - feed latency)
+    f = pd.merge_asof(f, q.rename(columns={"ts": "ts_quote"})[["ts_quote", "symbol", "bid", "ask", "mid"]],
+                      left_on="ts_seen", right_on="ts_quote", by="symbol",
+                      direction="backward", allow_exact_matches=False)
+    f["eff_spread_bps"] = 2 * f.side * (f.price - f.mid) / f.mid * 1e4
+    for h in horizons:
+        f["ts_h"] = f.ts + pd.Timedelta(h)
+        f = pd.merge_asof(f.sort_values("ts_h"),
+                          q[["ts", "symbol", "mid"]].rename(columns={"ts": "ts_m", "mid": f"mid_{h}"}),
+                          left_on="ts_h", right_on="ts_m", by="symbol", direction="backward")
+        f[f"markout_{h}_bps"] = f.side * (f[f"mid_{h}"] - f.price) / f.price * 1e4
+        f = f.drop(columns=["ts_h", "ts_m"])
+    return f.sort_values("ts")</code></pre>
+  <div class="callout pitfall">
+    <p class="callout-title">Pitfall</p>
+    <p>Joining fills to quotes on the venue's matching time while the quotes carry your capture time mixes two clocks. The fill then appears to happen <em>before</em> the quote move it caused, effective spreads look too small, and passive markouts look too good. Join on one clock (capture time is usually right), and keep the venue's matching time as an attribute for ordering events within that venue.</p>
+  </div>
+
+  <h3 id="ch15-orders">The order data model</h3>
+  <p>Slippage is computed per parent order, but the data arrives per child order and per execution report. The model has three levels, and the lineage between them must survive every cancel/replace.</p>
+  <ul>
+    <li><strong>Parent order:</strong> what the client or portfolio manager asked for. Store the decision time, the arrival time, a snapshot of the arrival NBBO and mid, side, size, limit price, urgency, benchmark, the algorithm and a <em>parameter snapshot ID</em>, and every amendment with its time.</li>
+    <li><strong>Child order:</strong> each order sent to a venue, with its venue, order type, price, size, time in force and the tactic that created it. A replace creates a new child version that links to its predecessor.</li>
+    <li><strong>Execution:</strong> each fill, with price, size, venue, liquidity flag and fees.</li>
+  </ul>
+  <p>The FIX protocol (<a class="cite" href="#ref-fix">FIX Trading Community</a>) carries most of this. These are the tags that TCA pipelines lean on:</p>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th class="num">Tag</th><th>Field</th><th>Why TCA needs it</th></tr></thead>
+      <tbody>
+        <tr><td class="num">11</td><td>ClOrdID</td><td>Your identifier for each child order version</td></tr>
+        <tr><td class="num">41</td><td>OrigClOrdID</td><td>Links a cancel or replace to the version it modifies; rebuilds the replace chain</td></tr>
+        <tr><td class="num">37</td><td>OrderID</td><td>Venue or broker identifier, for matching against venue and drop-copy records</td></tr>
+        <tr><td class="num">17</td><td>ExecID</td><td>Unique execution report identifier; the de-duplication key</td></tr>
+        <tr><td class="num">150</td><td>ExecType</td><td>What happened: new, trade, cancelled, replaced, rejected</td></tr>
+        <tr><td class="num">39</td><td>OrdStatus</td><td>Order state after the event</td></tr>
+        <tr><td class="num">31</td><td>LastPx</td><td>Price of this fill</td></tr>
+        <tr><td class="num">32</td><td>LastQty</td><td>Quantity of this fill</td></tr>
+        <tr><td class="num">14 / 151</td><td>CumQty / LeavesQty</td><td>Running filled and open quantity, for reconciliation</td></tr>
+        <tr><td class="num">30</td><td>LastMkt</td><td>Venue (MIC) where this fill happened, the basis of venue analysis (Chapter 11)</td></tr>
+        <tr><td class="num">851</td><td>LastLiquidityInd</td><td>1 = added liquidity, 2 = removed liquidity, 3 = routed out; later FIX versions add further values</td></tr>
+        <tr><td class="num">60</td><td>TransactTime</td><td>When the event happened at the counterparty</td></tr>
+        <tr><td class="num">52</td><td>SendingTime</td><td>When the message was sent (header field)</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <pre data-label="Python"><code class="language-python">from dataclasses import dataclass
+from datetime import datetime
+from typing import Optional
+
+@dataclass(frozen=True)
+class ParentOrder:
+    parent_id: str
+    symbol: str
+    side: int                 # +1 buy, -1 sell
+    qty: int
+    decision_ts: datetime     # when the PM / signal decided
+    arrival_ts: datetime      # when the order reached the algo
+    arrival_mid: float        # snapshot at arrival_ts, from the capture-time book
+    limit_px: Optional[float]
+    algo: str
+    params_id: str            # immutable, versioned parameter snapshot used for this order
+    benchmark: str            # 'arrival', 'vwap', 'close', ...
+
+@dataclass(frozen=True)
+class ChildOrder:
+    clordid: str              # FIX 11
+    orig_clordid: Optional[str]   # FIX 41, None for the first version
+    parent_id: str
+    venue: str
+    order_type: str           # 'limit', 'ioc', 'midpeg', ...
+    px: Optional[float]
+    qty: int
+    sent_ts: datetime         # capture-time of the outbound message
+    tactic: str               # which tactic created it, for attribution
+
+@dataclass(frozen=True)
+class Fill:
+    exec_id: str              # FIX 17, de-duplication key
+    clordid: str
+    last_px: float            # FIX 31
+    last_qty: int             # FIX 32
+    last_mkt: str             # FIX 30
+    liquidity: int            # FIX 851: 1 added, 2 removed, 3 routed out
+    fee_per_share: float      # negative for rebates
+    transact_ts: datetime     # FIX 60
+    capture_ts: datetime</code></pre>
+  <div class="callout eng">
+    <p class="callout-title">Engineering note</p>
+    <ul>
+      <li>Treat execution reports as an append-only event log and derive order state from it. Never overwrite a row in place, because corrections and busts arrive later and must be replayable.</li>
+      <li>Reconcile the trading system's fills against an independent drop copy every day. Missing or duplicated fills move IS by more than most model improvements.</li>
+      <li>Record fees and rebates per fill at the rate actually charged, not from a static table. Fee schedules change monthly and tier-dependent pricing makes the same venue cost different amounts on different days.</li>
+    </ul>
+  </div>
+
+  <h3 id="ch15-architecture">Reference architecture</h3>
+  <p>Figure 15.1 shows the layers of Chapter 0 as a running system. Market data flows from venues through feed handlers and a book builder into a signal layer. The decision path then runs from scheduler to tactics to the smart order router, through pre-trade risk checks and order gateways, back to the venues. A drop copy and a tick-and-order store feed research and calibration, which push versioned parameters back into the scheduler and tactics.</p>
+  <figure class="fig" id="fig-15-1">
+    <div class="diagram">
+      <svg viewBox="0 0 760 330" role="img" aria-label="Execution system architecture: venues, feed handlers, book builder and signals feed the scheduler, tactics, router, pre-trade risk and gateways, which send orders back to venues. Fills go to a drop copy and a tick and order store that feed research and calibration, which updates scheduler and tactic parameters.">
+        <rect class="dg-box" x="12" y="16" width="156" height="60" rx="6"/>
+        <text class="dg-text" x="24" y="40">Venues</text>
+        <text class="dg-label" x="24" y="60">lit, dark, auctions</text>
+        <rect class="dg-box" x="206" y="16" width="156" height="60" rx="6"/>
+        <text class="dg-text" x="218" y="40">Feed handlers</text>
+        <text class="dg-label" x="218" y="60">decode, gap recovery</text>
+        <rect class="dg-box" x="400" y="16" width="156" height="60" rx="6"/>
+        <text class="dg-text" x="412" y="40">Book builder</text>
+        <text class="dg-label" x="412" y="60">MBO → depth, NBBO</text>
+        <rect class="dg-box" x="594" y="16" width="156" height="60" rx="6"/>
+        <text class="dg-text" x="606" y="40">Signals, features</text>
+        <text class="dg-label" x="606" y="60">imbalance, OFI, vol</text>
+        <line class="dg-line" x1="170" y1="46" x2="202" y2="46" marker-end="url(#dg-arrow)"/>
+        <line class="dg-line" x1="364" y1="46" x2="396" y2="46" marker-end="url(#dg-arrow)"/>
+        <line class="dg-line" x1="558" y1="46" x2="590" y2="46" marker-end="url(#dg-arrow)"/>
+
+        <rect class="dg-box-accent" x="628" y="136" width="128" height="60" rx="6"/>
+        <text class="dg-text" x="640" y="160">Scheduler</text>
+        <text class="dg-label" x="640" y="180">how much, when</text>
+        <rect class="dg-box-accent" x="474" y="136" width="128" height="60" rx="6"/>
+        <text class="dg-text" x="486" y="160">Tactics</text>
+        <text class="dg-label" x="486" y="180">price, size, type</text>
+        <rect class="dg-box-accent" x="320" y="136" width="128" height="60" rx="6"/>
+        <text class="dg-text" x="332" y="160">Order router</text>
+        <text class="dg-label" x="332" y="180">venue choice</text>
+        <rect class="dg-box-warm" x="166" y="136" width="128" height="60" rx="6"/>
+        <text class="dg-text" x="178" y="160">Pre-trade risk</text>
+        <text class="dg-label" x="178" y="180">15c3-5 controls</text>
+        <rect class="dg-box" x="12" y="136" width="128" height="60" rx="6"/>
+        <text class="dg-text" x="24" y="160">Gateways</text>
+        <text class="dg-label" x="24" y="180">FIX, binary OE</text>
+        <line class="dg-line" x1="626" y1="166" x2="606" y2="166" marker-end="url(#dg-arrow)"/>
+        <line class="dg-line" x1="472" y1="166" x2="452" y2="166" marker-end="url(#dg-arrow)"/>
+        <line class="dg-line" x1="318" y1="166" x2="298" y2="166" marker-end="url(#dg-arrow)"/>
+        <line class="dg-line" x1="164" y1="166" x2="144" y2="166" marker-end="url(#dg-arrow)"/>
+
+        <line class="dg-line" x1="690" y1="78" x2="690" y2="132" marker-end="url(#dg-arrow)"/>
+        <text class="dg-label" x="682" y="110" text-anchor="end">market state</text>
+        <line class="dg-line-s1" x1="52" y1="134" x2="52" y2="80" marker-end="url(#dg-arrow-s1)"/>
+        <text class="dg-label" x="60" y="110">orders</text>
+
+        <rect class="dg-box" x="12" y="256" width="200" height="60" rx="6"/>
+        <text class="dg-text" x="24" y="280">Drop copy</text>
+        <text class="dg-label" x="24" y="300">independent fill record</text>
+        <rect class="dg-box" x="280" y="256" width="200" height="60" rx="6"/>
+        <text class="dg-text" x="292" y="280">Tick and order store</text>
+        <text class="dg-label" x="292" y="300">TCA, replay, audit</text>
+        <rect class="dg-box-warm" x="548" y="256" width="200" height="60" rx="6"/>
+        <text class="dg-text" x="560" y="280">Research, calibration</text>
+        <text class="dg-label" x="560" y="300">models, A/B tests</text>
+        <line class="dg-line" x1="100" y1="198" x2="100" y2="252" marker-end="url(#dg-arrow)"/>
+        <text class="dg-label" x="108" y="230">executions</text>
+        <line class="dg-line" x1="214" y1="286" x2="276" y2="286" marker-end="url(#dg-arrow)"/>
+        <line class="dg-line" x1="482" y1="286" x2="544" y2="286" marker-end="url(#dg-arrow)"/>
+        <line class="dg-line-s2" x1="700" y1="254" x2="700" y2="200" marker-end="url(#dg-arrow-s2)"/>
+        <line class="dg-line-s2" x1="580" y1="254" x2="580" y2="200" marker-end="url(#dg-arrow-s2)"/>
+        <text class="dg-label" x="640" y="232" text-anchor="middle">parameters</text>
+      </svg>
+    </div>
+    <figcaption><b>Figure 15.1</b> Illustrative reference architecture. Blue boxes are the decision layers of Chapter 0; the warm boxes are the control points (risk checks, and the research loop that changes parameters). The tick and order store also records the raw market data feeds, which the diagram omits for clarity.</figcaption>
+  </figure>
+  <p>Each layer has a different latency class and a different failure mode. Feed handlers fail by dropping packets (detect gaps with sequence numbers and recover from snapshots before the book is trusted again). The book builder fails by going crossed or stale (stop quoting when the book is inconsistent). The scheduler fails slowly, by drifting from its target (Chapter 8). Tactics and the router fail fast, by sending too many orders or orders at the wrong price. The pre-trade risk layer exists for those fast failures. In the US, the SEC market access rule, Rule 15c3-5 (<a class="cite" href="#ref-sec2010">SEC 2010</a>), requires broker-dealers with market access to apply pre-trade controls. These include credit and capital thresholds and checks that prevent erroneous orders, such as orders that exceed price or size parameters. Put these checks in the order path itself, not in a side process that can fall behind.</p>
+
+  <h3 id="ch15-latency">Latency budgets: when microseconds matter</h3>
+  <p>Latency is worth money only where the decision horizon is comparable to it. Quantify both sides before optimizing. A schedule decision that is delayed by 1 ms on a stock with 2% daily volatility carries price risk of about</p>
+  \[ \sigma\sqrt{\Delta t} \;=\; 200\ \text{bps}\times\sqrt{\frac{0.001\ \text{s}}{23{,}400\ \text{s}}} \;\approx\; 0.04\ \text{bps}, \]
+  <p>since a 6.5-hour session has 23,400 seconds. That is negligible. A passive order racing to the front of a new queue in a large-tick name is a different matter. Its entire expected value, the half-spread minus adverse selection (Chapter 10), depends on arriving before the other participants who saw the same event. Being second in a race decided in microseconds can turn a positive-value order into a negative one (<a class="cite" href="#ref-moallemi2016">Moallemi &amp; Yuan 2016</a>; <a class="cite" href="#ref-budish2015">Budish, Cramton &amp; Shim 2015</a>).</p>
+  <figure class="fig" id="fig-15-2">
+    <div class="controls" id="ctl-15-2"></div>
+    <div class="chart" id="chart-15-2"></div>
+    <figcaption><b>Figure 15.2</b> Tick-to-trade latency budget by stage, log scale. Illustrative orders of magnitude for four deployment styles, not measurements of any system: an FPGA fast path; kernel-bypass software, co-located; standard kernel networking, co-located; and kernel-bypass software in a data centre about 50 km from the venue (light in fibre covers about 1 km per 5 µs). Measure your own budget with hardware timestamps at each stage.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    var stages = ['Decode', 'Book', 'Signal', 'Risk', 'Encode', 'Wire'];
+    var prof = {
+      fpga: [0.3, 0.2, 0.5, 0.2, 0.3, 1],
+      bypass: [2, 1.5, 5, 1.5, 3, 1],
+      kernel: [12, 1.5, 5, 1.5, 20, 1],
+      remote: [2, 1.5, 5, 1.5, 3, 250]
+    };
+    MS.interactive('#chart-15-2', '#ctl-15-2', [
+      { type: 'select', key: 'p', label: 'Deployment', value: 'bypass', options: [
+        { value: 'fpga', label: 'FPGA fast path, co-located' },
+        { value: 'bypass', label: 'Kernel-bypass software, co-located' },
+        { value: 'kernel', label: 'Kernel networking, co-located' },
+        { value: 'remote', label: 'Kernel-bypass software, ~50 km away' }
+      ] }
+    ], function (v) {
+      var vals = prof[v.p], total = MS.sum(vals), imax = vals.indexOf(Math.max.apply(null, vals));
+      return {
+        height: 280,
+        x: { type: 'band' },
+        y: { type: 'log', label: 'Microseconds (log scale)', domain: [0.1, 1000], format: function (y) { return y < 1 ? String(y) : MS.fmt.int(y); } },
+        series: [{ name: 'Latency', type: 'bar', data: stages.map(function (s, i) { return [s, vals[i]]; }), color: 1, labels: true,
+          labelFormat: function (y) { return (y < 1 ? y.toFixed(1) : y.toFixed(0)) + ' µs'; },
+          format: function (y) { return (y < 1 ? y.toFixed(1) : y.toFixed(0)) + ' µs'; } }],
+        readout: [
+          { label: 'Tick-to-trade, wire included', value: (total < 10 ? total.toFixed(1) : total.toFixed(0)) + ' µs' },
+          { label: 'Largest stage', value: stages[imax] }
+        ]
+      };
+    });
+  });
+  </script>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Decision</th><th>Decision horizon</th><th>Latency that matters</th><th>Spend engineering on</th></tr></thead>
+      <tbody>
+        <tr><td>Joining a new queue, cancelling ahead of a sweep (large tick)</td><td>Microseconds</td><td>Every µs on the critical path</td><td>Co-location, kernel bypass, FPGA, lean risk checks</td></tr>
+        <tr><td>Taking liquidity on a short-horizon signal (Chapter 9)</td><td>Milliseconds to seconds</td><td>Tens to hundreds of µs</td><td>Co-location, feature freshness</td></tr>
+        <tr><td>Child order placement for a schedule</td><td>Seconds</td><td>Milliseconds</td><td>Correct book state, robust routing</td></tr>
+        <tr><td>Schedule and urgency decisions (Chapters 7–8)</td><td>Minutes to days</td><td>Hardly any</td><td>Data quality, forecasts, cost models</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3 id="ch15-calibration">Calibration cadence</h3>
+  <p>Models age at different speeds, and each needs its own refit schedule and its own validation gate. A gate is a check that must pass before a new parameter set reaches production. Every parameter set is immutable and versioned, and the parent order records which version it ran with (the <code>params_id</code> above). Without that link, post-trade analysis cannot tell a market change from a configuration change.</p>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Model</th><th>Inputs</th><th>Refit</th><th>Validation gate</th></tr></thead>
+      <tbody>
+        <tr><td>Intraday volume curves (<a href="#ch08">Ch 8</a>)</td><td>20–60 days of bucketed volume, event calendar</td><td>Daily, before the open</td><td>Forecast error not worse than a naive curve; special days flagged</td></tr>
+        <tr><td>Volatility and spread forecasts</td><td>Intraday returns and quotes</td><td>Daily, plus intraday updates</td><td>Coverage of realized values by forecast intervals</td></tr>
+        <tr><td>Market impact model (<a href="#ch05">Ch 5</a>, <a href="#ch06">6</a>)</td><td>Parent orders, fills, forecast σ and V</td><td>Monthly or quarterly; needs thousands of orders</td><td>Out-of-sample normalized cost residuals with mean near 0 and sd near 1 (<a href="#ch13">Ch 13</a>)</td></tr>
+        <tr><td>Fill and markout models (<a href="#ch10">Ch 10</a>, <a href="#ch14">14</a>)</td><td>Child orders, MBO snapshots</td><td>Weekly</td><td>Calibration curve and Brier score per regime</td></tr>
+        <tr><td>Short-horizon signals (<a href="#ch09">Ch 9</a>)</td><td>MBO or top-of-book events</td><td>Weekly</td><td>Out-of-sample R² and decay profile stable</td></tr>
+        <tr><td>Venue statistics (<a href="#ch11">Ch 11</a>)</td><td>Child fills and markouts by venue</td><td>Continuous, rolling windows</td><td>Minimum sample sizes; drift alarms</td></tr>
+        <tr><td>Option fair value and surface (<a href="#ch12">Ch 12</a>)</td><td>Option quotes and trades, underlying</td><td>Real time</td><td>No-arbitrage checks; residuals against traded prices</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3 id="ch15-monitoring">Monitoring and guardrails</h3>
+  <h4>Live slippage bands</h4>
+  <p>A running parent order can be compared with its pre-trade expectation while it trades. Mark the unfilled remainder at the current mid. The running shortfall at time \(t\), in return units, is</p>
+  \[ \IS_t \;=\; \frac{d}{X p_0}\Big[\sum_{t_i\le t} q_i\,(p_i - p_0) \;+\; x_t\,(m_t - p_0)\Big]. \]
+  <p>Write each fill price as the mid plus an execution cost, and integrate by parts. The price-noise part of \(\IS_t\) is then \(\tfrac{d}{X p_0}\int_0^t x_u\,dm_u\), so with mid volatility \(\sigma\) (daily, in return units) its standard deviation is</p>
+  \[ \operatorname{sd}(\IS_t) \;=\; \sigma\,\sqrt{\int_0^t \Big(\frac{x_u}{X}\Big)^2 du}\;. \]
+  <p>For a linear schedule over horizon \(T\), \(x_u/X = 1-u/T\), so \(\operatorname{sd}(\IS_t) = \sigma\sqrt{\tfrac{T}{3}\big(1-(1-t/T)^3\big)}\). At \(t=T\) this reduces to the \(\sigma\sqrt{T/3}\) of Chapter 0. The expected path is the pre-trade cost estimate accrued in proportion to the executed fraction. Figure 15.3 draws the resulting band around one simulated order.</p>
+  <figure class="fig" id="fig-15-3">
+    <div class="controls" id="ctl-15-3"></div>
+    <div class="chart" id="chart-15-3"></div>
+    <figcaption><b>Figure 15.3</b> Running implementation shortfall of one buy order against its expected path and a ±2 sd band. Simulated: linear schedule over half a trading day (3.25 h), expected execution cost 8 bps on filled shares, Brownian mid with the chosen daily volatility plus an optional adverse drift. A point marks the first exit from the ±3 sd band, if any.</figcaption>
+  </figure>
+  <script>
+  MS.onReady(function () {
+    MS.interactive('#chart-15-3', '#ctl-15-3', [
+      { key: 'sigma', label: 'Daily volatility', min: 0.5, max: 4, step: 0.1, value: 2, fmt: function (v) { return v.toFixed(1) + '%'; } },
+      { key: 'drift', label: 'Adverse drift while trading', min: 0, max: 600, step: 25, value: 0, fmt: function (v) { return v.toFixed(0) + ' bps/day'; } },
+      { type: 'button', key: 'seed', label: 'Simulate another day' }
+    ], function (v) {
+      var rng = MS.rng(1503 + 31 * v.seed), steps = 200, T = 0.5, dt = T / steps, sig = v.sigma * 100, cbar = 8;
+      var is = 0, real = [[0, 0]], expd = [[0, 0]], band = [[0, 0, 0]], breach = null, sdEnd = 0, eEnd = 0;
+      for (var k = 1; k <= steps; k++) {
+        var x = 1 - (k - 1) / steps;
+        var dm = v.drift * dt + sig * Math.sqrt(dt) * rng.normal();
+        is += x * dm + cbar / steps;
+        var f = k / steps, hrs = f * T * 6.5;
+        var e = cbar * f, sd = sig * Math.sqrt((T / 3) * (1 - Math.pow(1 - f, 3)));
+        real.push([hrs, is]); expd.push([hrs, e]); band.push([hrs, e - 2 * sd, e + 2 * sd]);
+        if (!breach && k > 4 && Math.abs(is - e) > 3 * sd) breach = [hrs, is];
+        sdEnd = sd; eEnd = e;
+      }
+      var ann = [{ type: 'hline', y: 0, label: 'arrival', align: 'left' }];
+      if (breach) ann.push({ type: 'point', x: breach[0], y: breach[1], label: '3 sd alert', color: 'ink' });
+      return {
+        height: 300,
+        x: { label: 'Hours since the order started', domain: [0, T * 6.5] },
+        y: { label: 'Running shortfall (bps of order notional)' },
+        series: [
+          { name: '±2 sd band', type: 'band', data: band, color: 'muted' },
+          { name: 'Expected', data: expd, color: 'ink', dash: true },
+          { name: 'Realized', data: real, color: 1 }
+        ],
+        annotations: ann,
+        readout: [
+          { label: 'Final shortfall', value: is.toFixed(1) + ' bps' },
+          { label: 'Expected', value: eEnd.toFixed(1) + ' bps' },
+          { label: 'z at end', value: ((is - eEnd) / sdEnd).toFixed(2) },
+          { label: 'First 3 sd exit', value: breach ? breach[0].toFixed(2) + ' h' : 'none' }
+        ]
+      };
+    });
+  });
+  </script>
+  <p>The band is wide. With 2% daily volatility, the final standard deviation for this half-day order is \(200\sqrt{0.5/3}\approx 82\) bps, ten times the expected cost. A hidden adverse drift of 150 bps per day adds about \(150\times T/2 \approx 38\) bps (the order holds half its size on average), which a single order's band barely registers. Two conclusions follow. Per-order bands catch gross failures such as a stuck order, a runaway tactic or a wrong side. Systematic problems are caught by aggregation: average the normalized residuals \(z_i = (\IS_i - \E[\IS_i])/\operatorname{sd}(\IS_i)\) across the \(n\) orders of an algorithm in a day. Their mean has standard deviation \(1/\sqrt n\) if the model is right, so a drift that is invisible in one order becomes obvious across a few hundred. Chapter 13 covers the statistics, including the correlation between orders on the same day that inflates that \(1/\sqrt n\).</p>
+
+  <h4>What to watch, and what stops trading</h4>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Signal</th><th>Typical alert</th><th>Typical automatic action</th></tr></thead>
+      <tbody>
+        <tr><td>Running IS against band</td><td>Beyond 3 sd for a sustained period</td><td>Pause the tactic, alert the desk</td></tr>
+        <tr><td>Daily mean of normalized cost residuals per algo</td><td>Beyond 3 / √n</td><td>Research ticket; consider rollback of the last parameter change</td></tr>
+        <tr><td>Fill, reject and cancel rates per venue</td><td>Sharp change against the trailing distribution</td><td>Down-weight the venue in the router</td></tr>
+        <tr><td>Order-to-trade and message rates</td><td>Approaching venue or internal limits</td><td>Throttle</td></tr>
+        <tr><td>Latency percentiles (p50, p99, p99.9)</td><td>p99 above budget</td><td>Disable latency-sensitive tactics</td></tr>
+        <tr><td>Book consistency (crossed, stale, sequence gaps)</td><td>Any occurrence</td><td>Stop quoting on the affected symbol until recovered</td></tr>
+        <tr><td>Clock offset</td><td>Outside tolerance</td><td>Flag data for exclusion from research</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>Guardrails are the hard limits that hold whatever a model says:</p>
+  <ul>
+    <li><strong>Price collars:</strong> no child order priced beyond a band around a trusted reference price.</li>
+    <li><strong>Participation and size caps:</strong> maximum participation rate, child size and notional per interval.</li>
+    <li><strong>Duplicate and runaway detection:</strong> repeated identical orders, rapid cancel/replace loops, fills exceeding the parent size.</li>
+    <li><strong>Self-trade prevention</strong> across your own strategies.</li>
+    <li><strong>Kill switches</strong> per tactic, per algorithm, per client and globally. They must be tested regularly, by people, in production-like conditions.</li>
+  </ul>
+  <div class="callout pitfall">
+    <p class="callout-title">Pitfall</p>
+    <p>Alert fatigue defeats monitoring. With a ±2 sd band checked continuously, a large minority of orders cross it at some point by chance: in the Figure 15.3 model about a quarter to a half, depending on how often you sample, because a random walk keeps testing the band. Alert on 3 sd with persistence, on aggregates rather than single orders, and on hard failures (rejects, book inconsistencies, limit breaches) immediately. Review every alert rule that fires more than a few times a week without leading to action.</p>
+  </div>
+
+  <h3 id="ch15-regulation">Regulation that shapes the data you keep</h3>
+  <p>Regulation sets minimum standards for evidence and controls. The summary below was current as of December 2026; several dates have moved repeatedly, so verify the current status before relying on any of it. This is not legal advice.</p>
+  <ul>
+    <li><strong>Best execution.</strong> In the US, FINRA Rule 5310 (<a class="cite" href="#ref-finra5310">FINRA 5310</a>) requires a broker-dealer to use reasonable diligence to ascertain the best market for a security and trade there so that the resulting price is as favourable as possible under prevailing market conditions. In the EU, MiFID II Article 27 requires firms to take all sufficient steps to obtain the best possible result, taking into account price, costs, speed, likelihood of execution and settlement, size and other relevant factors. Both require that you can show your execution quality, which in practice means the TCA pipeline of Chapter 13 running on the data model above.</li>
+    <li><strong>EU and UK execution reports.</strong> The MiFID II review deleted the RTS 28 top-five-venue reports, and ESMA asked national regulators to deprioritise their supervision from February 2024 (<a class="cite" href="#ref-esma2024">ESMA 2024</a>). The venue-level RTS 27 reports were suspended in 2021, and our understanding is that the review dropped them as well; check the current text. The UK removed both (<a class="cite" href="#ref-fca2021">FCA 2021</a>). The underlying best execution obligation is unchanged.</li>
+    <li><strong>US execution quality and routing disclosure.</strong> Amendments to Rule 605 (<a class="cite" href="#ref-sec2024r605">SEC 2024</a>) expand which firms must publish execution quality statistics and change the metrics. Their compliance date was extended to August 2026. Rule 606 requires disclosure of order routing, including customer-specific reports for not-held orders on request.</li>
+    <li><strong>Tick size and access fees.</strong> The SEC adopted a half-penny tick for tick-constrained NMS stocks and cut the access-fee cap from 30 to 10 mils per share (<a class="cite" href="#ref-sec2024tick">SEC 2024</a>). The compliance dates have been extended by exemptive orders. When these changes take effect they alter queue lengths, spreads in ticks and rebate economics, which invalidates calibrated fill models, venue rankings and placement policies (<a href="#ch02">Chapters 2</a>, <a href="#ch10">10</a> and <a href="#ch11">11</a>). Plan a recalibration for the switch date.</li>
+    <li><strong>Market access and audit.</strong> Rule 15c3-5 governs the pre-trade controls above. The Consolidated Audit Trail (CAT) and MiFID II transaction reporting require complete order lifecycle records with synchronized clocks. Their exact timestamp and clock requirements are set in the plan and rule texts, so check them for your activity.</li>
+  </ul>
+
+  <h3 id="ch15-loop">The research loop</h3>
+  <p>The chapters of this handbook become lower slippage only through a disciplined loop. Each pass changes one thing for one stated reason, and each change is measured before it is kept.</p>
+  <figure class="fig" id="fig-15-4">
+    <div class="diagram">
+      <svg viewBox="0 0 760 216" role="img" aria-label="Research loop: measure, attribute, hypothesize, simulate, A/B test, deploy, monitor, and back to measure.">
+        <rect class="dg-box" x="12" y="20" width="164" height="66" rx="6"/>
+        <text class="dg-text" x="24" y="42">1 · Measure</text>
+        <text class="dg-label" x="24" y="60">IS, markouts, fills</text>
+        <text class="dg-mono" x="24" y="77">Ch 1, 4</text>
+        <rect class="dg-box" x="202" y="20" width="164" height="66" rx="6"/>
+        <text class="dg-text" x="214" y="42">2 · Attribute</text>
+        <text class="dg-label" x="214" y="60">cost model residuals</text>
+        <text class="dg-mono" x="214" y="77">Ch 5, 13</text>
+        <rect class="dg-box-accent" x="392" y="20" width="164" height="66" rx="6"/>
+        <text class="dg-text" x="404" y="42">3 · Hypothesize</text>
+        <text class="dg-label" x="404" y="60">one change at a time</text>
+        <text class="dg-mono" x="404" y="77">Ch 6–12</text>
+        <rect class="dg-box-accent" x="582" y="20" width="164" height="66" rx="6"/>
+        <text class="dg-text" x="594" y="42">4 · Simulate</text>
+        <text class="dg-label" x="594" y="60">queue and impact aware</text>
+        <text class="dg-mono" x="594" y="77">Ch 14</text>
+        <rect class="dg-box-warm" x="582" y="136" width="164" height="66" rx="6"/>
+        <text class="dg-text" x="594" y="158">5 · A/B test</text>
+        <text class="dg-label" x="594" y="176">randomized, powered</text>
+        <text class="dg-mono" x="594" y="193">Ch 13</text>
+        <rect class="dg-box" x="392" y="136" width="164" height="66" rx="6"/>
+        <text class="dg-text" x="404" y="158">6 · Deploy</text>
+        <text class="dg-label" x="404" y="176">flagged and ramped</text>
+        <text class="dg-mono" x="404" y="193">Ch 14, 15</text>
+        <rect class="dg-box" x="202" y="136" width="164" height="66" rx="6"/>
+        <text class="dg-text" x="214" y="158">7 · Monitor</text>
+        <text class="dg-label" x="214" y="176">bands, drift, alerts</text>
+        <text class="dg-mono" x="214" y="193">Ch 15</text>
+        <line class="dg-line" x1="178" y1="53" x2="198" y2="53" marker-end="url(#dg-arrow)"/>
+        <line class="dg-line" x1="368" y1="53" x2="388" y2="53" marker-end="url(#dg-arrow)"/>
+        <line class="dg-line" x1="558" y1="53" x2="578" y2="53" marker-end="url(#dg-arrow)"/>
+        <line class="dg-line" x1="664" y1="88" x2="664" y2="132" marker-end="url(#dg-arrow)"/>
+        <line class="dg-line" x1="580" y1="169" x2="560" y2="169" marker-end="url(#dg-arrow)"/>
+        <line class="dg-line" x1="390" y1="169" x2="370" y2="169" marker-end="url(#dg-arrow)"/>
+        <path class="dg-line" d="M200,169 H94 V90" marker-end="url(#dg-arrow)"/>
+      </svg>
+    </div>
+    <figcaption><b>Figure 15.4</b> The slippage research loop. Steps 1–3 turn data into a specific hypothesis; steps 4–5 test it, first cheaply in simulation, then for real; steps 6–7 ship it safely and watch for decay, which feeds the next measurement.</figcaption>
+  </figure>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Step</th><th>Question to answer</th><th>Artefact that proves it was done</th></tr></thead>
+      <tbody>
+        <tr><td>Measure</td><td>Is the cost number complete and correctly signed, including opportunity cost and fees?</td><td>Reconciled IS per parent order, with the benchmark snapshot stored</td></tr>
+        <tr><td>Attribute</td><td>Which part of cost is unexplained by size, volatility, spread and urgency?</td><td>Residual report by algo, tactic, venue and regime</td></tr>
+        <tr><td>Hypothesize</td><td>Which mechanism causes the residual, and which single change would fix it?</td><td>A written hypothesis with an expected effect size in bps</td></tr>
+        <tr><td>Simulate</td><td>Does the change help on the simulator rung that captures the mechanism?</td><td>Simulation report, with the rung and its known blind spots</td></tr>
+        <tr><td>A/B test</td><td>Does it help live, at the stated power?</td><td>Pre-registered test plan, sample size, result with confidence interval</td></tr>
+        <tr><td>Deploy</td><td>Can it be turned off instantly, and is the exposure bounded?</td><td>Feature flag, ramp schedule, new <code>params_id</code></td></tr>
+        <tr><td>Monitor</td><td>Is the effect holding, and is anything else breaking?</td><td>Dashboards and alert rules tied to the change</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3 id="ch15-checklist">Slippage optimization checklist</h3>
+  <p>One concrete action per chapter, as a starting audit of an existing execution stack.</p>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Chapter</th><th>Action</th></tr></thead>
+      <tbody>
+        <tr><td><a href="#ch01">1</a> Measuring slippage</td><td>Store decision and arrival prices per parent. Report full implementation shortfall, including opportunity cost and fees. Choose each order's benchmark deliberately.</td></tr>
+        <tr><td><a href="#ch02">2</a> Limit order book</td><td>Build books from MBO where available. Document every venue's priority rules, order types and fee tiers, and track tick-size changes.</td></tr>
+        <tr><td><a href="#ch03">3</a> Price formation</td><td>Sign trades with venue aggressor flags rather than inference wherever possible, and estimate spread components per stock.</td></tr>
+        <tr><td><a href="#ch04">4</a> Liquidity metrics</td><td>Compute markouts at several horizons by venue, order type and liquidity flag, on one clock.</td></tr>
+        <tr><td><a href="#ch05">5</a> Square-root law</td><td>Calibrate pre-trade impact on your own fills, normalized by forecast (not realized) volatility and volume.</td></tr>
+        <tr><td><a href="#ch06">6</a> Transient impact</td><td>Account for impact decay between child orders and across the days of multi-day orders.</td></tr>
+        <tr><td><a href="#ch07">7</a> Optimal execution</td><td>Express urgency as an explicit risk aversion and re-optimize on a receding horizon under constraints.</td></tr>
+        <tr><td><a href="#ch08">8</a> Schedules</td><td>Forecast intraday volume with an event calendar, and plan closing-auction participation explicitly.</td></tr>
+        <tr><td><a href="#ch09">9</a> Book signals</td><td>Use imbalance, OFI and micro-price for timing only where the signal horizon exceeds your reaction latency.</td></tr>
+        <tr><td><a href="#ch10">10</a> Order placement</td><td>Model fill probability with survival methods and price adverse selection into every limit-versus-market decision.</td></tr>
+        <tr><td><a href="#ch11">11</a> Routing</td><td>Rank venues on net cost (fees plus markouts), not fill rate alone. Treat dark-pool allocation as censored learning.</td></tr>
+        <tr><td><a href="#ch12">12</a> Derivatives</td><td>Use queue-aware tactics in large-tick futures. Measure options slippage against fair value in vol points, and use hedging bands.</td></tr>
+        <tr><td><a href="#ch13">13</a> TCA methodology</td><td>Normalize costs, cluster standard errors by day, and run powered, randomized A/B tests with variance reduction.</td></tr>
+        <tr><td><a href="#ch14">14</a> Simulation and learning</td><td>Validate simulators on stylized facts, use queue- and impact-aware replay, and deploy learned policies through shadow mode.</td></tr>
+        <tr><td>15 Engineering</td><td>Discipline clocks, preserve order lineage, version every parameter set, monitor with aggregated residuals, and test kill switches.</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="takeaways">
+    <h4>Takeaways</h4>
+    <ul>
+      <li>Record MBO data and hardware capture timestamps, and join on one clock with strictly-earlier as-of joins shifted by feed latency. Most slippage analysis errors are join errors.</li>
+      <li>Keep parent, child and execution lineage intact through every cancel/replace, reconcile against a drop copy, and log the parameter version with every parent order.</li>
+      <li>Spend latency engineering where the decision horizon is microseconds (queue races, sniping), and spend it on data quality and models everywhere else.</li>
+      <li>Per-order slippage bands catch gross failures. Systematic drift shows up only in aggregated normalized residuals.</li>
+      <li>Hard guardrails and tested kill switches bound the damage any model can do, and regulation sets the minimum evidence your TCA must produce.</li>
+    </ul>
+  </div>
+</section>
